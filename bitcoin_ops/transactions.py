@@ -124,31 +124,69 @@ class OPReturnTransactionBuilder:
         prev_tx: Transaction,
         witness_data: bytes | None = None,
     ) -> Transaction:
-        """Create a transaction with optional OP_RETURN and/or P2WSH witness data outputs."""
+        """Create a single-input transaction (convenience wrapper)."""
+        return self.create_transaction_multi(
+            [
+                {
+                    "txid": utxo_txid,
+                    "vout": utxo_vout,
+                    "value": utxo_amount,
+                    "prev_tx": prev_tx,
+                }
+            ],
+            op_return_data_list,
+            witness_data=witness_data,
+        )
 
+    def create_transaction_multi(
+        self,
+        inputs: list[dict],
+        op_return_data_list: list[bytes],
+        witness_data: bytes | None = None,
+    ) -> Transaction:
+        """Create a transaction spending multiple P2WPKH UTXOs.
+
+        Each entry in `inputs` must be a dict with:
+          - "txid": previous transaction id (64 hex chars)
+          - "vout": output index in the previous transaction
+          - "value": output value in satoshis
+          - "prev_tx": the full previous Transaction
+        """
+        if not inputs:
+            raise ValueError("at least one input is required")
         if self.fee_rate <= 0:
             raise ValueError("fee rate must be greater than zero")
-        if len(utxo_txid) != 64:
-            raise ValueError("UTXO transaction ID must be 64 hexadecimal characters")
-        try:
-            bytes.fromhex(utxo_txid)
-        except ValueError as exc:
-            raise ValueError("UTXO transaction ID must be hexadecimal") from exc
-        if utxo_vout < 0 or utxo_vout >= len(prev_tx.vout):
-            raise IndexError("UTXO output index is outside the previous transaction")
-        if prev_tx.vout[utxo_vout].value != utxo_amount:
-            raise ValueError(
-                "UTXO amount does not match the previous transaction output"
-            )
+
+        for utxo in inputs:
+            utxo_txid: str = utxo["txid"]
+            utxo_vout: int = utxo["vout"]
+            utxo_amount: int = utxo["value"]
+            prev_tx: Transaction = utxo["prev_tx"]
+            if len(utxo_txid) != 64:
+                raise ValueError(
+                    "UTXO transaction ID must be 64 hexadecimal characters"
+                )
+            try:
+                bytes.fromhex(utxo_txid)
+            except ValueError as exc:
+                raise ValueError("UTXO transaction ID must be hexadecimal") from exc
+            if utxo_vout < 0 or utxo_vout >= len(prev_tx.vout):
+                raise IndexError(
+                    "UTXO output index is outside the previous transaction"
+                )
+            if prev_tx.vout[utxo_vout].value != utxo_amount:
+                raise ValueError(
+                    "UTXO amount does not match the previous transaction output"
+                )
 
         # Create transaction
         # NOTE: pass explicit lists - embit's Transaction uses mutable default
         # arguments (vin=[], vout=[]) that are shared between instances.
         tx = Transaction(version=2, vin=[], vout=[], locktime=0)
 
-        # Add input
-        txin = TransactionInput(bytes.fromhex(utxo_txid), utxo_vout)
-        tx.vin.append(txin)
+        # Add inputs
+        for utxo in inputs:
+            tx.vin.append(TransactionInput(bytes.fromhex(utxo["txid"]), utxo["vout"]))
 
         # Add OP_RETURN outputs
         total_op_return_size = 0
@@ -179,23 +217,39 @@ class OPReturnTransactionBuilder:
         # OP_RETURN output: 9 + script_len bytes (non-witness)
         # P2WSH output: 9 + 34 = 43 bytes (non-witness, fixed)
         # Change output (P2WPKH): 31 bytes
-        # For the P2WPKH input witness: (1 + 73 + 33) = 107 witness bytes -> 107/4 = ~27 vbytes
         p2wsh_output_size = 43 if witness_data is not None else 0
-        estimated_vsize = 10 + 68 + total_op_return_size + p2wsh_output_size + 31
-        fee = int(self.fee_rate * estimated_vsize)
+        n_inputs = len(inputs)
+        total_input = sum(utxo["value"] for utxo in inputs)
 
-        fee = max(fee, 1)
+        def estimated_fee(with_change: bool) -> int:
+            change_size = 31 if with_change else 0
+            vsize = (
+                10
+                + 68 * n_inputs
+                + total_op_return_size
+                + p2wsh_output_size
+                + change_size
+            )
+            return max(1, int(self.fee_rate * vsize))
 
-        # Calculate change: subtract fee and the sats locked in P2WSH output
         p2wsh_locked = P2WSH_DUST if witness_data is not None else 0
-        change_amount = utxo_amount - fee - p2wsh_locked
 
+        # Assume a change output first; drop it if change would be dust
+        fee = estimated_fee(with_change=True)
+        change_amount = total_input - fee - p2wsh_locked
         if change_amount < 546:  # Dust limit
+            fee = estimated_fee(with_change=False)
+            change_amount = total_input - fee - p2wsh_locked
+            if change_amount < 0:
+                raise ValueError(
+                    f"insufficient input value: {total_input} sats cannot cover "
+                    f"fee ({fee} sats) and locked P2WSH dust ({p2wsh_locked} sats)"
+                )
             print(
                 f"⚠️  Warning: Change amount ({change_amount} sats) is below dust limit."
             )
             print(
-                f"    Total fee will be {utxo_amount - p2wsh_locked} sats instead of {fee} sats"
+                f"    Total fee will be {total_input - p2wsh_locked} sats instead of {fee} sats"
             )
             # Don't add change output, all goes to fee
         else:
@@ -208,26 +262,15 @@ class OPReturnTransactionBuilder:
 
         return tx
 
-    def sign_transaction(
+    def sign_transaction_multi(
         self,
         tx: Transaction,
-        utxo_txid: str,
-        utxo_vout: int,
-        prev_output: TransactionOutput,
-        witness_data: bytes | None = None,
+        prev_outputs: list[TransactionOutput],
     ) -> Transaction:
-        """Sign a P2WPKH input spending transaction using PSBT.
-
-        If witness_data is provided, the transaction also contains a P2WSH output
-        (value=0) whose witness script embeds the data. That output is unspendable
-        at zero value but the data is permanently stored in the witness script hash.
-        The input being spent is always a standard P2WPKH, so signing is unchanged.
-        """
-        # Create PSBT
+        """Sign a transaction spending one or more P2WPKH inputs via PSBT."""
         psbt = PSBT(tx)
-
-        # Set witness UTXO info for the P2WPKH input
-        psbt.inputs[0].witness_utxo = prev_output
+        for i, prev_output in enumerate(prev_outputs):
+            psbt.inputs[i].witness_utxo = prev_output
 
         # Sign with private key (embit handles segwit sighash internally for P2WPKH)
         psbt.sign_with(self.wallet.priv_key)
@@ -241,6 +284,17 @@ class OPReturnTransactionBuilder:
             )
 
         return final_tx
+
+    def sign_transaction(
+        self,
+        tx: Transaction,
+        utxo_txid: str,
+        utxo_vout: int,
+        prev_output: TransactionOutput,
+        witness_data: bytes | None = None,
+    ) -> Transaction:
+        """Sign a single-input P2WPKH transaction (convenience wrapper)."""
+        return self.sign_transaction_multi(tx, [prev_output])
 
     def spend_p2wsh_transaction(
         self,

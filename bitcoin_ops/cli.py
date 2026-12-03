@@ -4,6 +4,7 @@ import argparse
 import os
 
 import requests
+from embit.transaction import Transaction
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import RequestException
 
@@ -71,6 +72,57 @@ def resolve_fee_rate(
 
     print(f"⚠️  Fee estimation unavailable, falling back to {DEFAULT_FEE_RATE} sat/vB")
     return DEFAULT_FEE_RATE
+
+
+# Rough per-input vsize used for coin selection (P2WPKH input + share of overhead)
+INPUT_VSIZE_ESTIMATE = 68
+
+
+def select_utxos_for_amount(
+    utxos: list[dict],
+    required_for,
+    allow_unconfirmed: bool = False,
+    max_inputs: int = 20,
+) -> list[dict]:
+    """Greedily pick UTXOs (largest first) until required_for(n_inputs) is met.
+
+    `required_for` maps the number of selected inputs to the satoshis they must
+    cover, since the fee grows with every added input.
+    """
+    confirmed = [
+        u
+        for u in utxos
+        if allow_unconfirmed or u.get("status", {}).get("confirmed", True)
+    ]
+    skipped_unconfirmed = 0 if allow_unconfirmed else len(utxos) - len(confirmed)
+    if not confirmed and not allow_unconfirmed:
+        raise ValueError(
+            "only unconfirmed UTXOs available - wait for a confirmation or pass "
+            "--spend-unconfirmed (re-spending unconfirmed change triggers RBF rules)"
+        )
+
+    ranked = sorted(confirmed, key=lambda u: u["value"], reverse=True)
+    selected: list[dict] = []
+    total = 0
+    for utxo in ranked:
+        if selected and total >= required_for(len(selected)):
+            break
+        selected.append(utxo)
+        total += utxo["value"]
+        if len(selected) >= max_inputs:
+            break
+
+    if total < required_for(len(selected)):
+        hint = (
+            " (unconfirmed UTXOs were skipped - use --spend-unconfirmed to include them)"
+            if skipped_unconfirmed and not allow_unconfirmed
+            else ""
+        )
+        raise ValueError(
+            f"insufficient confirmed funds: {total} sats across {len(selected)} "
+            f"UTXO(s), need {required_for(len(selected))} sats{hint}"
+        )
+    return selected
 
 
 def select_utxo(
@@ -277,12 +329,15 @@ Environment Variables:
         dest="utxo_index",
         type=int,
         metavar="N",
-        help="Index of UTXO to use (if multiple available). Alias: --utxo-index",
+        action="append",
+        help="Index of UTXO to spend (repeatable to combine several). "
+        "Defaults to automatic selection. Alias: --utxo-index",
     )
     parser.add_argument(
         "--utxo-index",  # legacy alias
         dest="utxo_index",
         type=int,
+        action="append",
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
@@ -695,9 +750,29 @@ def main(argv: list[str] | None = None):
             )
         return
 
-    # Select UTXO
+    # Select UTXO(s)
+    op_return_overhead = sum(10 + len(d.encode("utf-8")) for d in op_return_list)
+    p2wsh_reserve = (43 + 330) if witness_data is not None else 0
+
+    def required_for(n_inputs: int) -> int:
+        vsize = (
+            10
+            + INPUT_VSIZE_ESTIMATE * n_inputs
+            + op_return_overhead
+            + p2wsh_reserve
+            + 31
+        )
+        return max(1, int(fee_rate * vsize))
+
     try:
-        selected_utxo = select_utxo(utxos, args.utxo_index, args.spend_unconfirmed)
+        if args.utxo_index:
+            selected_utxos = [
+                select_utxo(utxos, i, args.spend_unconfirmed) for i in args.utxo_index
+            ]
+        else:
+            selected_utxos = select_utxos_for_amount(
+                utxos, required_for, args.spend_unconfirmed
+            )
     except IndexError as e:
         print(f"✗ Invalid UTXO index: {e}")
         return
@@ -705,15 +780,25 @@ def main(argv: list[str] | None = None):
         print(f"✗ {e}")
         return
 
-    print(f"\n✓ Using UTXO: {selected_utxo['txid']}:{selected_utxo['vout']}")
-    print(f"  Amount: {selected_utxo['value']} sats")
+    if len(selected_utxos) == 1:
+        print(
+            f"\n✓ Using UTXO: {selected_utxos[0]['txid']}:{selected_utxos[0]['vout']}"
+        )
+        print(f"  Amount: {selected_utxos[0]['value']} sats")
+    else:
+        print(f"\n✓ Using {len(selected_utxos)} UTXOs:")
+        for u in selected_utxos:
+            print(f"  • {u['txid']}:{u['vout']} ({u['value']} sats)")
 
-    # Fetch previous transaction
-    print("\n⌛ Fetching previous transaction...")
-    prev_tx = utxo_mgr.fetch_transaction(selected_utxo["txid"])
-    if not prev_tx:
-        print("✗ Failed to fetch previous transaction")
-        return
+    # Fetch previous transactions (one per unique txid)
+    print("\n⌛ Fetching previous transaction(s)...")
+    prev_txs: dict[str, Transaction] = {}
+    for txid in {u["txid"] for u in selected_utxos}:
+        prev_tx = utxo_mgr.fetch_transaction(txid)
+        if not prev_tx:
+            print(f"✗ Failed to fetch previous transaction {txid}")
+            return
+        prev_txs[txid] = prev_tx
 
     # Build and sign transaction
     print("\n⌛ Building transaction...")
@@ -792,22 +877,23 @@ def main(argv: list[str] | None = None):
             print("  Maximum reasonable size is around 10KB")
             return
 
-    tx = builder.create_transaction(
-        selected_utxo["txid"],
-        selected_utxo["vout"],
-        selected_utxo["value"],
-        op_return_data_list,
-        prev_tx,
-        witness_data=witness_data,
+    tx_inputs: list[dict] = [
+        {
+            "txid": u["txid"],
+            "vout": u["vout"],
+            "value": u["value"],
+            "prev_tx": prev_txs[u["txid"]],
+        }
+        for u in selected_utxos
+    ]
+    tx = builder.create_transaction_multi(
+        tx_inputs, op_return_data_list, witness_data=witness_data
     )
 
     print("⌛ Signing transaction...")
-    final_tx = builder.sign_transaction(
+    final_tx = builder.sign_transaction_multi(
         tx,
-        selected_utxo["txid"],
-        selected_utxo["vout"],
-        prev_tx.vout[selected_utxo["vout"]],
-        witness_data=witness_data,
+        [inp["prev_tx"].vout[inp["vout"]] for inp in tx_inputs],
     )
 
     print("\n" + "=" * 80)

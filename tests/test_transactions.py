@@ -4,6 +4,7 @@ import pytest
 from embit import ec, script
 from embit.transaction import Transaction, TransactionOutput
 
+from bitcoin_ops.cli import select_utxos_for_amount
 from bitcoin_ops.networks import DEFAULT_RPC_PORTS, is_testnet, push_url, tx_url
 from bitcoin_ops.providers import BlockchainProvider
 from bitcoin_ops.transactions import OPReturnTransactionBuilder, decode_op_return_script
@@ -187,6 +188,146 @@ class TestSpendP2WSH:
         )
         assert len(tx.vin) == 2
         assert len(tx.vin[1].witness.items) == 2  # P2WPKH input also signed
+
+
+class TestMultiInput:
+    def funded_utxo(self, builder, txid_hex, value):
+        prev = funded_prev_tx(builder, value)
+        return (
+            {"txid": txid_hex, "vout": 0, "value": value, "prev_tx": prev},
+            prev,
+        )
+
+    def test_multi_input_signs_and_verifies_all_inputs(self, builder):
+        inp1, prev1 = self.funded_utxo(builder, "11" * 32, 30_000)
+        inp2, prev2 = self.funded_utxo(builder, "22" * 32, 40_000)
+
+        tx = builder.create_transaction_multi([inp1, inp2], [b"multi"])
+        assert len(tx.vin) == 2
+
+        final_tx = builder.sign_transaction_multi(tx, [prev1.vout[0], prev2.vout[0]])
+        assert len(final_tx.vin[0].witness.items) == 2
+        assert len(final_tx.vin[1].witness.items) == 2
+
+        # Cryptographically verify each input's BIP143 signature
+        script_code = p2wpkh_script_code(builder.wallet.pub_key)
+        for i, (inp, prev) in enumerate([(inp1, prev1), (inp2, prev2)]):
+            sig = final_tx.vin[i].witness.items[0]
+            msg_hash = final_tx.sighash_segwit(
+                i, script_code, inp["prev_tx"].vout[0].value
+            )
+            assert builder.wallet.pub_key.verify(ec.Signature.parse(sig[:-1]), msg_hash)
+
+    def test_multi_input_fee_grows_with_input_count(self, builder):
+        inp1, _prev1 = self.funded_utxo(builder, "11" * 32, 30_000)
+        inp2, _prev2 = self.funded_utxo(builder, "22" * 32, 40_000)
+
+        one_in = builder.create_transaction_multi([inp1], [b"x"])
+        two_in = builder.create_transaction_multi([inp1, inp2], [b"x"])
+
+        def change_of(tx):
+            return next(o for o in tx.vout if o.value > 0).value
+
+        # Same outputs, more input value -> change difference reflects the
+        # extra 40k input minus one extra input's fee (~68 vB * 2 sat/vB)
+        diff = change_of(two_in) - change_of(one_in)
+        assert 40_000 - 300 < diff <= 40_000
+
+    def test_multi_input_insufficient_funds_raises(self, builder):
+        inp1, _prev1 = self.funded_utxo(builder, "11" * 32, 100)
+        with pytest.raises(ValueError, match="insufficient input value"):
+            builder.create_transaction_multi(
+                [inp1], [b"very long data " * 5], witness_data=b"x" * 100
+            )
+
+    def test_single_input_wrapper_matches_multi(self, builder):
+        inp1, prev1 = self.funded_utxo(builder, "11" * 32, 50_000)
+        via_wrapper = builder.create_transaction(
+            inp1["txid"], 0, inp1["value"], [b"data"], prev1
+        )
+        via_multi = builder.create_transaction_multi([inp1], [b"data"])
+        assert via_wrapper.serialize() == via_multi.serialize()
+
+
+class TestSelectUtxosForAmount:
+    def test_picks_fewest_inputs_largest_first(self):
+        utxos = [
+            {
+                "txid": "a" * 64,
+                "vout": 0,
+                "value": 1_000,
+                "status": {"confirmed": True},
+            },
+            {
+                "txid": "b" * 64,
+                "vout": 0,
+                "value": 50_000,
+                "status": {"confirmed": True},
+            },
+            {
+                "txid": "c" * 64,
+                "vout": 0,
+                "value": 2_000,
+                "status": {"confirmed": True},
+            },
+        ]
+        required_for = lambda n: 10_000 + 100 * n  # noqa: E731
+        selected = select_utxos_for_amount(utxos, required_for)
+        assert [u["txid"][0] for u in selected] == ["b"]
+
+    def test_combines_utxos_when_one_is_not_enough(self):
+        utxos = [
+            {
+                "txid": "a" * 64,
+                "vout": 0,
+                "value": 6_000,
+                "status": {"confirmed": True},
+            },
+            {
+                "txid": "b" * 64,
+                "vout": 0,
+                "value": 6_000,
+                "status": {"confirmed": True},
+            },
+        ]
+        required_for = lambda n: 10_000 + 100 * n  # noqa: E731
+        selected = select_utxos_for_amount(utxos, required_for)
+        assert len(selected) == 2
+
+    def test_skips_unconfirmed_and_raises_when_short(self):
+        utxos = [
+            {
+                "txid": "a" * 64,
+                "vout": 0,
+                "value": 9_000,
+                "status": {"confirmed": False},
+            },
+            {
+                "txid": "b" * 64,
+                "vout": 0,
+                "value": 1_000,
+                "status": {"confirmed": True},
+            },
+        ]
+        required_for = lambda n: 10_000  # noqa: E731
+        with pytest.raises(ValueError, match="--spend-unconfirmed"):
+            select_utxos_for_amount(utxos, required_for)
+        selected = select_utxos_for_amount(utxos, required_for, allow_unconfirmed=True)
+        assert len(selected) == 2
+
+    def test_max_inputs_cap(self):
+        utxos = [
+            {
+                "txid": f"{i}" * 64,
+                "vout": 0,
+                "value": 100,
+                "status": {"confirmed": True},
+            }
+            for i in range(30)
+        ]
+        required_for = lambda n: 1_000_000  # noqa: E731
+        with pytest.raises(ValueError, match="insufficient"):
+            select_utxos_for_amount(utxos, required_for, max_inputs=5)
 
 
 class TestProviderBroadcastUrl:
