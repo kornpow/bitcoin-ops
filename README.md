@@ -179,6 +179,33 @@ uv run bitcoin-ops --data "My message" -x --electrum 192.168.1.50:50001
 uv run bitcoin-ops --network test4 --data "hello testnet4" -x --electrum electrum.blockstream.info:60001
 ```
 
+### Inspect without broadcasting
+```bash
+# Full breakdown of a transaction you're about to send (build + sign, no broadcast)
+uv run bitcoin-ops --data "My message" --dry-run
+
+# Decode any raw transaction hex (no wallet required)
+uv run bitcoin-ops --decode 020000000001010c4e54...
+```
+
+### Automatic fee estimation
+```bash
+# Derive the fee rate from the network (~30 min confirmation target)
+uv run bitcoin-ops --data "My message" --fee-rate auto -x
+
+# With an Electrum server, the estimate comes from your own node
+uv run bitcoin-ops --data "My message" --fee-rate auto --electrum 192.168.1.50:50001
+```
+
+### Combine multiple UTXOs
+```bash
+# Automatic selection: picks the fewest, largest confirmed UTXOs that cover the fee
+uv run bitcoin-ops --data "My message" -x
+
+# Or pick UTXOs explicitly by index (repeat the flag to combine)
+uv run bitcoin-ops --data "My message" --utxo-index 0 --utxo-index 2 -x
+```
+
 ## Command-Line Options
 
 ```
@@ -186,10 +213,13 @@ Options:
   --wallet-file PATH           Path to wallet key file (default: wallet.key, supports ~ expansion)
   --network {test,test4,main}  Bitcoin network: testnet3, testnet4, or mainnet (default: test)
   --data TEXT                  Data to include in OP_RETURN output
-  --fee-rate FLOAT             Fee rate in sat/vB (default: 2.0, supports fractional rates)
+  --fee-rate RATE              Fee rate in sat/vB (default: 2.0; 'auto' derives it from the network)
   --check-balance              Check wallet balance and available UTXOs
   --history                    Show all historical OP_RETURN transactions
-  --utxo-index INT             Index of UTXO to use (if multiple available)
+  --utxo-index INT             Index of UTXO to spend (repeatable to combine several; default: automatic)
+  --spend-unconfirmed          Allow spending unconfirmed UTXOs (may trigger RBF replacement rules)
+  --dry-run                    Build and sign but do NOT broadcast; print a full transaction breakdown
+  --decode HEX                 Decode raw transaction hex and show its contents (no wallet needed)
   --allow-large-opreturn       Allow OP_RETURN data >80 bytes (may not relay)
   --broadcast                  Automatically broadcast to mempool.space
   --electrum HOST[:PORT]       Broadcast via an Electrum server (default port 50001)
