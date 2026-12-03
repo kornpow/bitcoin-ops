@@ -9,6 +9,15 @@ from requests.exceptions import RequestException
 
 from .electrum import ElectrumClient
 from .errors import BitcoinOpsError
+from .networks import (
+    DEFAULT_RPC_PORTS,
+    DISPLAY_NAMES,
+    EMBIT_NETWORK,
+    FAUCET_URLS,
+    is_testnet,
+    push_url,
+    tx_url,
+)
 from .providers import BlockchainProvider
 from .transactions import OPReturnTransactionBuilder, decode_op_return_script
 from .wallet import WalletManager
@@ -103,8 +112,8 @@ Environment Variables:
     parser.add_argument(
         "--network",
         default="test",
-        choices=["test", "main"],
-        help="Bitcoin network (default: test)",
+        choices=["test", "test4", "main"],
+        help="Bitcoin network: test (testnet3), test4 (testnet4), or main (default: test)",
     )
 
     # --- Data mode flags ---
@@ -258,7 +267,7 @@ Environment Variables:
     parser.add_argument(
         "--rpc-port",
         type=int,
-        help="Bitcoin Core RPC port (default: 8332 for mainnet, 18332 for testnet)",
+        help="Bitcoin Core RPC port (default: 8332 mainnet, 18332 testnet3, 48332 testnet4)",
     )
     parser.add_argument(
         "--rpc-only",
@@ -300,14 +309,14 @@ def main(argv: list[str] | None = None):
     print("Bitcoin OP_RETURN Transaction Creator")
     print("=" * 80)
 
-    wallet_mgr = WalletManager(wallet_file, args.network)
+    wallet_mgr = WalletManager(wallet_file, EMBIT_NETWORK[args.network])
     try:
         _, _, address = wallet_mgr.load_or_generate_key()
     except BitcoinOpsError as exc:
         print(f"✗ {exc}")
         return
 
-    print(f"\n{'Testnet' if args.network == 'test' else 'Mainnet'} Address: {address}")
+    print(f"\n{DISPLAY_NAMES[args.network]} Address: {address}")
     print("=" * 80)
 
     # Build RPC URL if credentials provided
@@ -319,7 +328,7 @@ def main(argv: list[str] | None = None):
         use_rpc = True
     elif args.rpc_user and args.rpc_password:
         # Default ports
-        port = args.rpc_port or (18332 if args.network == "test" else 8332)
+        port = args.rpc_port or DEFAULT_RPC_PORTS[args.network]
         rpc_url = f"http://{args.rpc_user}:{args.rpc_password}@{args.rpc_host}:{port}"
         use_rpc = True
 
@@ -351,8 +360,8 @@ def main(argv: list[str] | None = None):
             api_base = utxo_mgr.api_base
 
             # Get address transactions
-            tx_url = f"{api_base}/address/{address}/txs"
-            response = http.get(tx_url, timeout=10)
+            txs_url = f"{api_base}/address/{address}/txs"
+            response = http.get(txs_url, timeout=10)
             response.raise_for_status()
             transactions = response.json()
 
@@ -409,10 +418,7 @@ def main(argv: list[str] | None = None):
                     print(f"    Data: (could not decode: {e})")
 
                 # Link to view on mempool.space
-                if args.network == "test":
-                    print(f"    View: https://mempool.space/testnet/tx/{tx['txid']}")
-                else:
-                    print(f"    View: https://mempool.space/tx/{tx['txid']}")
+                print(f"    View: {tx_url(args.network, tx['txid'])}")
 
             print("\n" + "=" * 80)
             print(f"Total OP_RETURN transactions: {len(op_return_txs)}")
@@ -429,9 +435,11 @@ def main(argv: list[str] | None = None):
 
     if not utxos:
         print("\n⚠️  No funds available!")
-        print("\n📝 To get testnet coins, visit a faucet:")
-        print("   • https://testnet-faucet.mempool.co/")
-        print("   • https://coinfaucet.eu/en/btc-testnet/")
+        faucets = FAUCET_URLS[args.network]
+        if faucets:
+            print(f"\n📝 To get {DISPLAY_NAMES[args.network]} coins, visit a faucet:")
+            for faucet in faucets:
+                print(f"   • {faucet}")
         print(f"\n   Send coins to: {address}")
         return
 
@@ -579,10 +587,7 @@ def main(argv: list[str] | None = None):
                     ElectrumClient.parse_url(args.electrum), tx_hex
                 )
                 if txid:
-                    if args.network == "test":
-                        print(f"  View: https://mempool.space/testnet/tx/{txid}")
-                    else:
-                        print(f"  View: https://mempool.space/tx/{txid}")
+                    print(f"  View: {tx_url(args.network, txid)}")
             else:
                 broadcast_url = utxo_mgr.broadcast_url
                 print("\n⌛ Broadcasting to mempool.space...")
@@ -592,10 +597,7 @@ def main(argv: list[str] | None = None):
                         txid = response.text.strip()
                         print("\n✓ Broadcast successful!")
                         print(f"  TXID: {txid}")
-                        if args.network == "test":
-                            print(f"  View: https://mempool.space/testnet/tx/{txid}")
-                        else:
-                            print(f"  View: https://mempool.space/tx/{txid}")
+                        print(f"  View: {tx_url(args.network, txid)}")
                     else:
                         print(
                             f"\n✗ Broadcast failed! Status {response.status_code}: {response.text}"
@@ -603,14 +605,9 @@ def main(argv: list[str] | None = None):
                 except RequestException as e:
                     print(f"\n✗ Network error during broadcast: {e}")
         else:
-            if args.network == "test":
-                print(
-                    "\n📡 To broadcast: run with -x, or paste hex at https://mempool.space/testnet/tx/push"
-                )
-            else:
-                print(
-                    "\n📡 To broadcast: run with -x, or paste hex at https://mempool.space/tx/push"
-                )
+            print(
+                f"\n📡 To broadcast: run with -x, or paste hex at {push_url(args.network)}"
+            )
         return
 
     # Select UTXO
@@ -746,22 +743,14 @@ def main(argv: list[str] | None = None):
                 ElectrumClient.parse_url(args.electrum), tx_hex
             )
             if txid:
-                if args.network == "test":
-                    print("\n  View on mempool.space:")
-                    print(f"  https://mempool.space/testnet/tx/{txid}")
-                else:
-                    print("\n  View on mempool.space:")
-                    print(f"  https://mempool.space/tx/{txid}")
+                print("\n  View on mempool.space:")
+                print(f"  {tx_url(args.network, txid)}")
         elif use_rpc:
             # Broadcast to local Bitcoin Core node via RPC
             print("\n⌛ Broadcasting transaction to Bitcoin Core RPC...")
 
             # Build RPC URL
-            port: int = (
-                args.rpc_port
-                if args.rpc_port
-                else (18332 if args.network == "test" else 8332)
-            )
+            port: int = args.rpc_port or DEFAULT_RPC_PORTS[args.network]
             if args.rpc_url:
                 rpc_url = args.rpc_url
             else:
@@ -811,13 +800,8 @@ def main(argv: list[str] | None = None):
                         txid = result.get("result", "")
                         print("\n✓ Transaction broadcast successful via RPC!")
                         print(f"  TXID: {txid}")
-
-                        if args.network == "test":
-                            print("\n  View on mempool.space:")
-                            print(f"  https://mempool.space/testnet/tx/{txid}")
-                        else:
-                            print("\n  View on mempool.space:")
-                            print(f"  https://mempool.space/tx/{txid}")
+                        print("\n  View on mempool.space:")
+                        print(f"  {tx_url(args.network, txid)}")
                 else:
                     print("\n✗ RPC request failed!")
                     print(f"  Status code: {response.status_code}")
@@ -851,12 +835,8 @@ def main(argv: list[str] | None = None):
                     print("\n✓ Transaction broadcast successful!")
                     print(f"  TXID: {txid}")
 
-                    if args.network == "test":
-                        print("\n  View on mempool.space:")
-                        print(f"  https://mempool.space/testnet/tx/{txid}")
-                    else:
-                        print("\n  View on mempool.space:")
-                        print(f"  https://mempool.space/tx/{txid}")
+                    print("\n  View on mempool.space:")
+                    print(f"  {tx_url(args.network, txid)}")
                 else:
                     print("\n✗ Broadcast failed!")
                     print(f"  Status code: {response.status_code}")
@@ -877,20 +857,19 @@ def main(argv: list[str] | None = None):
                 print(f"\n✗ Network error during broadcast: {e}")
     else:
         # Show manual broadcast instructions
-        if args.network == "test":
+        if is_testnet(args.network):
             print("\n📡 Broadcast options:")
             print("   • Run with -x to use mempool.space")
             print("   • Run with --electrum HOST[:PORT] to use an Electrum server")
             print("   • Run with --rpc-user/--rpc-password to use local Bitcoin Core")
-            print(
-                "   • Or manually paste hex at: https://mempool.space/testnet/tx/push"
-            )
+            print(f"   • Or manually paste hex at: {push_url(args.network)}")
         else:
             print("\n⚠️  MAINNET TRANSACTION - Verify carefully before broadcasting!")
             print("\n📡 Broadcast options:")
             print("   • Run with -x to use mempool.space")
+            print("   • Run with --electrum HOST[:PORT] to use an Electrum server")
             print("   • Run with --rpc-user/--rpc-password to use local Bitcoin Core")
-            print("   • Or manually paste hex at: https://mempool.space/tx/push")
+            print(f"   • Or manually paste hex at: {push_url(args.network)}")
 
 
 if __name__ == "__main__":

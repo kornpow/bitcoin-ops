@@ -6,6 +6,13 @@ import requests
 from embit.transaction import Transaction
 from requests.exceptions import RequestException
 
+# Default mempool-compatible API base per CLI network name
+API_BASES = {
+    "test": "https://mempool.space/testnet/api",
+    "test4": "https://mempool.space/testnet4/api",
+    "main": "https://mempool.space/api",
+}
+
 
 class BlockchainProvider:
     """Access blockchain data through Bitcoin Core or a mempool-compatible API."""
@@ -25,11 +32,7 @@ class BlockchainProvider:
         self.rpc_only = rpc_only
         self.http = http or requests.Session()
 
-        default_api_base = (
-            "https://mempool.space/testnet/api"
-            if network_name == "test"
-            else "https://mempool.space/api"
-        )
+        default_api_base = API_BASES.get(network_name, API_BASES["test"])
         self.api_base = (api_base or default_api_base).rstrip("/")
 
     @property

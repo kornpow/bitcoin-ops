@@ -4,6 +4,7 @@ import pytest
 from embit import ec, script
 from embit.transaction import Transaction, TransactionOutput
 
+from bitcoin_ops.networks import DEFAULT_RPC_PORTS, is_testnet, push_url, tx_url
 from bitcoin_ops.providers import BlockchainProvider
 from bitcoin_ops.transactions import OPReturnTransactionBuilder, decode_op_return_script
 from bitcoin_ops.wallet import WalletManager
@@ -198,6 +199,50 @@ class TestProviderBroadcastUrl:
             BlockchainProvider("main").broadcast_url == "https://mempool.space/api/tx"
         )
 
+    def test_testnet4_broadcast_url(self):
+        assert (
+            BlockchainProvider("test4").broadcast_url
+            == "https://mempool.space/testnet4/api/tx"
+        )
+
     def test_custom_api_base_is_used_for_broadcast(self):
         provider = BlockchainProvider("test", api_base="https://example.test/api")
         assert provider.broadcast_url == "https://example.test/api/tx"
+
+
+class TestNetworks:
+    def test_testnet4_registered_in_embit(self):
+        from embit.networks import NETWORKS
+
+        assert NETWORKS["testnet4"]["name"] == "Testnet4"
+        # Same key/address encoding as testnet3
+        assert NETWORKS["testnet4"]["wif"] == NETWORKS["test"]["wif"]
+        assert NETWORKS["testnet4"]["bech32"] == "tb"
+
+    def test_testnet4_wallet_address(self):
+        from embit.networks import NETWORKS
+
+        wallet = WalletManager(network_name="testnet4")
+        wallet.priv_key = ec.PrivateKey(bytes.fromhex("01" * 32))
+        address = script.p2wpkh(wallet.priv_key.get_public_key()).address(
+            network=NETWORKS["testnet4"]
+        )
+        assert address.startswith("tb1q")
+
+    def test_is_testnet(self):
+        assert is_testnet("test")
+        assert is_testnet("test4")
+        assert not is_testnet("main")
+        with pytest.raises(ValueError, match="Unknown network"):
+            is_testnet("signet")
+
+    def test_tx_and_push_urls(self):
+        assert (
+            tx_url("test4", "ab" * 32)
+            == f"https://mempool.space/testnet4/tx/{'ab' * 32}"
+        )
+        assert tx_url("main", "ab" * 32) == f"https://mempool.space/tx/{'ab' * 32}"
+        assert push_url("test4") == "https://mempool.space/testnet4/tx/push"
+
+    def test_default_rpc_ports(self):
+        assert DEFAULT_RPC_PORTS == {"test": 18332, "test4": 48332, "main": 8332}

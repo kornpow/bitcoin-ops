@@ -163,12 +163,28 @@ uv run bitcoin-ops --check-balance
 uv run bitcoin-ops --network main --data "Mainnet data" --fee-rate 5
 ```
 
+### Use testnet4
+```bash
+uv run bitcoin-ops --network test4 --check-balance
+```
+
+Testnet4 wallets use the same `tb1...` address format; get coins from the built-in faucet: <https://mempool.space/testnet4/faucet>
+
+### Broadcast via your own Electrum server
+```bash
+# Default port 50001 (mainnet Fulcrum/electrs); testnet3 servers usually use 51001
+uv run bitcoin-ops --data "My message" -x --electrum 192.168.1.50:50001
+
+# testnet4 via a public electrs instance
+uv run bitcoin-ops --network test4 --data "hello testnet4" -x --electrum electrum.blockstream.info:60001
+```
+
 ## Command-Line Options
 
 ```
 Options:
   --wallet-file PATH           Path to wallet key file (default: wallet.key, supports ~ expansion)
-  --network {test,main}        Bitcoin network (default: test)
+  --network {test,test4,main}  Bitcoin network: testnet3, testnet4, or mainnet (default: test)
   --data TEXT                  Data to include in OP_RETURN output
   --fee-rate FLOAT             Fee rate in sat/vB (default: 2.0, supports fractional rates)
   --check-balance              Check wallet balance and available UTXOs
@@ -176,11 +192,12 @@ Options:
   --utxo-index INT             Index of UTXO to use (if multiple available)
   --allow-large-opreturn       Allow OP_RETURN data >80 bytes (may not relay)
   --broadcast                  Automatically broadcast to mempool.space
+  --electrum HOST[:PORT]       Broadcast via an Electrum server (default port 50001)
   --rpc-url RPC_URL            Bitcoin Core RPC URL (http://user:pass@host:port)
   --rpc-user RPC_USER          Bitcoin Core RPC username
   --rpc-password RPC_PASSWORD  Bitcoin Core RPC password
   --rpc-host RPC_HOST          Bitcoin Core RPC host (default: localhost)
-  --rpc-port RPC_PORT          Bitcoin Core RPC port (18332 testnet, 8332 mainnet)
+  --rpc-port RPC_PORT          Bitcoin Core RPC port (8332 mainnet, 18332 testnet3, 48332 testnet4)
   --rpc-only                   Use ONLY RPC (scantxoutset, no external API)
   -h, --help                   Show help message
 ```
