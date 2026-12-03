@@ -10,6 +10,7 @@ from requests.exceptions import RequestException
 
 from .electrum import ElectrumClient
 from .errors import BitcoinOpsError
+from .inspect import describe_transaction
 from .networks import (
     DEFAULT_RPC_PORTS,
     DISPLAY_NAMES,
@@ -367,6 +368,16 @@ Environment Variables:
         help="Automatically broadcast transaction to mempool.space",
     )
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build and sign the transaction but do NOT broadcast; print a full breakdown",
+    )
+    parser.add_argument(
+        "--decode",
+        metavar="HEX",
+        help="Decode raw transaction hex and show its contents (no wallet needed)",
+    )
+    parser.add_argument(
         "-y",
         "--yes",
         action="store_true",
@@ -415,6 +426,20 @@ Environment Variables:
 
 def main(argv: list[str] | None = None):
     args = build_parser().parse_args(argv)
+
+    # --decode is standalone: parse and display, no wallet or network needed
+    if args.decode:
+        try:
+            decoded_tx = Transaction.parse(bytes.fromhex(args.decode))
+        except ValueError as exc:
+            print(f"✗ Invalid transaction hex: {exc}")
+            return
+        print("=" * 80)
+        for line in describe_transaction(decoded_tx, network=args.network):
+            print(line)
+        print("=" * 80)
+        return
+
     http = requests.Session()
 
     # Resolve wallet file path - support environment variable and expand paths
@@ -899,6 +924,18 @@ def main(argv: list[str] | None = None):
     print("\n" + "=" * 80)
     print("✓ Transaction created successfully!")
     print("=" * 80)
+
+    # Dry run: show the full breakdown instead of broadcasting
+    if args.dry_run:
+        print("\n🔍 Dry run - transaction was NOT broadcast:")
+        for line in describe_transaction(
+            final_tx,
+            network=args.network,
+            prev_outputs=[inp["prev_tx"].vout[inp["vout"]] for inp in tx_inputs],
+        ):
+            print(f"  {line}")
+        print("\n  Re-run without --dry-run (add -x) to broadcast.")
+        return
 
     tx_hex = final_tx.to_string()
     print(f"\nTransaction Hex:\n{tx_hex}")

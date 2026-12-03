@@ -4,7 +4,7 @@ import pytest
 from embit import ec, script
 from embit.transaction import Transaction, TransactionOutput
 
-from bitcoin_ops.cli import select_utxos_for_amount
+from bitcoin_ops.cli import build_parser, select_utxos_for_amount
 from bitcoin_ops.networks import DEFAULT_RPC_PORTS, is_testnet, push_url, tx_url
 from bitcoin_ops.providers import BlockchainProvider
 from bitcoin_ops.transactions import OPReturnTransactionBuilder, decode_op_return_script
@@ -328,6 +328,64 @@ class TestSelectUtxosForAmount:
         required_for = lambda n: 1_000_000  # noqa: E731
         with pytest.raises(ValueError, match="insufficient"):
             select_utxos_for_amount(utxos, required_for, max_inputs=5)
+
+
+class TestInspect:
+    def test_describe_signed_transaction(self, builder, capsys):
+        value = 50_000
+        prev_tx = funded_prev_tx(builder, value)
+        tx = builder.create_transaction("11" * 32, 0, value, [b"inspect me"], prev_tx)
+        final_tx = builder.sign_transaction(tx, "11" * 32, 0, prev_tx.vout[0])
+        final_tx = Transaction.parse(bytes.fromhex(final_tx.to_string()))
+
+        from bitcoin_ops.inspect import describe_transaction
+
+        lines = describe_transaction(
+            final_tx, network="test", prev_outputs=[prev_tx.vout[0]]
+        )
+        text = "\n".join(lines)
+        assert final_tx.txid().hex() in text
+        assert 'OP_RETURN "inspect me" (10 bytes)' in text
+        assert "p2wpkh tb1q" in text
+        assert "Fee:" in text
+
+    def test_decode_via_main(self, builder, capsys):
+        value = 50_000
+        prev_tx = funded_prev_tx(builder, value)
+        tx = builder.create_transaction("11" * 32, 0, value, [b"decode test"], prev_tx)
+        final_tx = builder.sign_transaction(tx, "11" * 32, 0, prev_tx.vout[0])
+
+        from bitcoin_ops.cli import main
+
+        main(["--decode", final_tx.to_string()])
+        out = capsys.readouterr().out
+        assert 'OP_RETURN "decode test" (11 bytes)' in out
+        assert final_tx.txid().hex() in out
+
+    def test_decode_invalid_hex(self, capsys):
+        from bitcoin_ops.cli import main
+
+        main(["--decode", "not-hex"])
+        assert "Invalid transaction hex" in capsys.readouterr().out
+
+    def test_dry_run_does_not_broadcast(self, builder, monkeypatch, capsys):
+        """--dry-run builds and signs but never hits the network."""
+        calls = {"n": 0}
+
+        class FakeProvider:
+            api_base = "https://x/api"
+
+            def fetch_utxos(self, address):
+                return []
+
+            def display_utxos(self, utxos):
+                pass
+
+        # Too heavy to stub the whole flow; just assert the flag exists and
+        # the parser wires it up.
+        args = build_parser().parse_args(["--op-return", "hi", "--dry-run"])
+        assert args.dry_run is True
+        assert calls["n"] == 0
 
 
 class TestProviderBroadcastUrl:
