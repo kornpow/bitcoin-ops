@@ -1,3 +1,5 @@
+from unittest import mock
+
 import pytest
 from embit import ec, script
 from embit.transaction import Transaction, TransactionOutput
@@ -13,6 +15,39 @@ from main import (
     positive_fee_rate,
     select_utxo,
 )
+
+
+class FakeHTTPSession:
+    """Records requested URLs and returns canned JSON responses."""
+
+    def __init__(self):
+        self.requested_urls = []
+        self.responses = {}
+        self.fail_get = False
+
+    def get(self, url, timeout):
+        self.requested_urls.append(url)
+        if self.fail_get:
+            # fee_estimates catches RequestException/ValueError
+            raise ValueError("network unavailable")
+        session = self
+        fees = session.responses.get("fees")
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                if "fees/recommended" in url and fees:
+                    return fees
+                return []
+
+        return Response()
+
+
+@pytest.fixture
+def fake_http():
+    return FakeHTTPSession()
 
 
 @pytest.fixture
@@ -111,6 +146,80 @@ def test_select_utxo_treats_missing_status_as_confirmed():
 def test_select_utxo_rejects_negative_index():
     with pytest.raises(IndexError, match="between 0 and 0"):
         select_utxo([{"value": 1_000}], -1)
+
+
+def test_fee_rate_value_accepts_auto_and_numbers():
+    from bitcoin_ops.cli import fee_rate_value
+
+    assert fee_rate_value("auto") == "auto"
+    assert fee_rate_value("AUTO") == "auto"
+    assert fee_rate_value("3.5") == 3.5
+    with pytest.raises(Exception, match="greater than zero"):
+        fee_rate_value("0")
+    with pytest.raises(Exception, match="must be a number"):
+        fee_rate_value("abc")
+
+
+def test_provider_fee_estimates(fake_http):
+    fake_http.responses["fees"] = {
+        "fastestFee": 5,
+        "halfHourFee": 3,
+        "hourFee": 2,
+        "economyFee": 1,
+        "minimumFee": 1,
+    }
+    provider = BlockchainProvider("test", http=fake_http)
+    estimates = provider.fee_estimates()
+    assert estimates is not None
+    assert estimates["halfHourFee"] == 3
+    assert fake_http.requested_urls[-1].endswith("/v1/fees/recommended")
+
+
+def test_provider_fee_estimates_returns_none_on_bad_payload(fake_http):
+    fake_http.responses["fees"] = {"unexpected": True}
+    assert BlockchainProvider("test", http=fake_http).fee_estimates() is None
+
+
+def test_resolve_fee_rate_uses_provider_estimate(fake_http, capsys):
+    from bitcoin_ops.cli import resolve_fee_rate
+
+    fake_http.responses["fees"] = {"halfHourFee": 4, "hourFee": 2}
+    assert resolve_fee_rate(BlockchainProvider("test", http=fake_http)) == 4.0
+    assert "4.0 sat/vB" in capsys.readouterr().out
+
+
+def test_resolve_fee_rate_falls_back_to_default(fake_http, capsys):
+    from bitcoin_ops.cli import DEFAULT_FEE_RATE, resolve_fee_rate
+
+    provider = BlockchainProvider("test", http=fake_http)
+    fake_http.fail_get = True
+    assert resolve_fee_rate(provider) == DEFAULT_FEE_RATE
+    assert "falling back" in capsys.readouterr().out
+
+
+def test_resolve_fee_rate_prefers_electrum(fake_http, capsys):
+    from bitcoin_ops.cli import resolve_fee_rate
+
+    class FakeElectrum:
+        def estimate_fee(self, blocks):
+            assert blocks == 6
+            return 7.5
+
+    assert (
+        resolve_fee_rate(BlockchainProvider("test", http=fake_http), FakeElectrum())
+        == 7.5
+    )
+    assert "Electrum" in capsys.readouterr().out
+
+
+def test_electrum_estimate_fee_converts_btc_kb_to_sat_vb():
+    from bitcoin_ops.electrum import ElectrumClient
+
+    client = ElectrumClient("h", 50001)
+    with mock.patch.object(client, "call", return_value=0.00012):
+        assert client.estimate_fee() == 12.0
+    with mock.patch.object(client, "call", return_value=0):
+        assert client.estimate_fee() is None
 
 
 def test_mainnet_broadcast_requires_exact_confirmation(monkeypatch):

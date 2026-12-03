@@ -96,6 +96,19 @@ class ElectrumClient:
         height = header.get("height") if isinstance(header, dict) else header
         return {"version": version, "height": height}
 
+    def estimate_fee(self, blocks: int = 6) -> float | None:
+        """Estimate the fee rate in sat/vB for confirmation within `blocks`."""
+        try:
+            result = self.call("blockchain.estimatefee", [blocks])
+            if not isinstance(result, (int, float, str)):
+                return None
+            btc_per_kb = float(result)
+            if btc_per_kb > 0:
+                return max(1.0, btc_per_kb * 100_000_000 / 1000)
+        except (BitcoinOpsError, TypeError, ValueError):
+            pass
+        return None
+
     def broadcast(self, tx_hex: str) -> str:
         """Broadcast a raw transaction; returns the txid on success."""
         result = self.call("blockchain.transaction.broadcast", [tx_hex])

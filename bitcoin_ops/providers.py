@@ -40,6 +40,26 @@ class BlockchainProvider:
         """URL for broadcasting raw transaction hex via the API provider."""
         return f"{self.api_base}/tx"
 
+    def fee_estimates(self) -> dict | None:
+        """Fetch recommended fee rates (sat/vB) from a mempool-compatible API.
+
+        Returns the raw estimates dict (fastestFee, halfHourFee, hourFee,
+        economyFee, minimumFee) or None when unavailable.
+        """
+        try:
+            url = f"{self.api_base}/v1/fees/recommended"
+            response = self.http.get(url, timeout=10)
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict) and any(
+                key in data
+                for key in ("fastestFee", "halfHourFee", "hourFee", "economyFee")
+            ):
+                return data
+        except (RequestException, ValueError) as exc:
+            print(f"⚠️  Could not fetch fee estimates: {exc}")
+        return None
+
     def _rpc_call(self, method: str, params: list, timeout: int = 10) -> Any:
         """Make an RPC call to Bitcoin Core"""
         if not self.rpc_url:

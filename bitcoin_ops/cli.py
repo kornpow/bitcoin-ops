@@ -34,6 +34,45 @@ def positive_fee_rate(value: str) -> float:
     return fee_rate
 
 
+def fee_rate_value(value: str) -> str | float:
+    """Accept 'auto' (network-derived) or a positive sat/vB number."""
+    if value.lower() == "auto":
+        return "auto"
+    return positive_fee_rate(value)
+
+
+DEFAULT_FEE_RATE = 2.0
+
+
+def resolve_fee_rate(
+    provider: BlockchainProvider, electrum=None, blocks: int = 6
+) -> float:
+    """Resolve --fee-rate auto into a concrete sat/vB value.
+
+    Prefers an Electrum server estimate when available, then the
+    mempool-compatible API, and finally falls back to DEFAULT_FEE_RATE.
+    """
+    if electrum is not None:
+        estimate = electrum.estimate_fee(blocks)
+        if estimate:
+            print(
+                f"✓ Fee rate (auto, Electrum {blocks}-block estimate): {estimate} sat/vB"
+            )
+            return estimate
+
+    estimates = provider.fee_estimates()
+    if estimates:
+        rate = float(estimates.get("halfHourFee") or 0) or float(
+            estimates.get("hourFee") or 0
+        )
+        if rate > 0:
+            print(f"✓ Fee rate (auto, ~30 min target): {rate} sat/vB")
+            return rate
+
+    print(f"⚠️  Fee estimation unavailable, falling back to {DEFAULT_FEE_RATE} sat/vB")
+    return DEFAULT_FEE_RATE
+
+
 def select_utxo(
     utxos: list[dict], index: int | None = None, allow_unconfirmed: bool = False
 ) -> dict:
@@ -210,9 +249,10 @@ Environment Variables:
     # --- Common flags ---
     parser.add_argument(
         "--fee-rate",
-        type=positive_fee_rate,
+        type=fee_rate_value,
         default=2.0,
-        help="Fee rate in sat/vB (default: 2.0, supports fractional rates like 0.5)",
+        help="Fee rate in sat/vB (default: 2.0; 'auto' derives it from the network, "
+        "supports fractional rates like 0.5)",
     )
     parser.add_argument(
         "-b",
@@ -375,6 +415,14 @@ def main(argv: list[str] | None = None):
         http=http,
         api_base=api_base,
     )
+
+    # Resolve auto fee rate once, before any transaction building
+    fee_rate: float = args.fee_rate  # type: ignore[assignment]
+    if fee_rate == "auto":
+        electrum_client = (
+            ElectrumClient.parse_url(args.electrum) if args.electrum else None
+        )
+        fee_rate = resolve_fee_rate(utxo_mgr, electrum_client)
 
     # If using RPC, check that txindex is enabled
     if use_rpc and not rpc_only:
@@ -597,7 +645,7 @@ def main(argv: list[str] | None = None):
                 )
 
         print("\n⌛ Building P2WSH spending transaction...")
-        builder = OPReturnTransactionBuilder(wallet_mgr, fee_rate=args.fee_rate)
+        builder = OPReturnTransactionBuilder(wallet_mgr, fee_rate=fee_rate)
         final_tx = builder.spend_p2wsh_transaction(
             p2wsh_txid,
             p2wsh_vout,
@@ -669,7 +717,7 @@ def main(argv: list[str] | None = None):
 
     # Build and sign transaction
     print("\n⌛ Building transaction...")
-    builder = OPReturnTransactionBuilder(wallet_mgr, fee_rate=args.fee_rate)
+    builder = OPReturnTransactionBuilder(wallet_mgr, fee_rate=fee_rate)
 
     # Convert all data strings to bytes
     op_return_data_list = (
