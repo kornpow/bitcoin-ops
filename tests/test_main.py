@@ -81,6 +81,33 @@ def test_select_utxo_defaults_to_largest_value():
     assert select_utxo(utxos, 0) == {"value": 1_000}
 
 
+def test_select_utxo_prefers_confirmed_over_larger_unconfirmed():
+    utxos = [
+        {"value": 9_000, "status": {"confirmed": False}},
+        {"value": 5_000, "status": {"confirmed": True}},
+    ]
+    assert select_utxo(utxos) == {"value": 5_000, "status": {"confirmed": True}}
+
+
+def test_select_utxo_unconfirmed_only_requires_opt_in():
+    utxos = [{"value": 5_000, "status": {"confirmed": False}}]
+    with pytest.raises(ValueError, match="--spend-unconfirmed"):
+        select_utxo(utxos)
+    assert select_utxo(utxos, allow_unconfirmed=True) == utxos[0]
+
+
+def test_select_utxo_explicit_unconfirmed_index_requires_opt_in():
+    utxos = [{"value": 5_000, "status": {"confirmed": False}}]
+    with pytest.raises(ValueError, match="unconfirmed"):
+        select_utxo(utxos, 0)
+    assert select_utxo(utxos, 0, allow_unconfirmed=True) == utxos[0]
+
+
+def test_select_utxo_treats_missing_status_as_confirmed():
+    # Providers without status info (e.g. some RPC paths) stay spendable
+    assert select_utxo([{"value": 1_000}]) == {"value": 1_000}
+
+
 def test_select_utxo_rejects_negative_index():
     with pytest.raises(IndexError, match="between 0 and 0"):
         select_utxo([{"value": 1_000}], -1)

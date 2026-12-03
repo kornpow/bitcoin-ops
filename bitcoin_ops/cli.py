@@ -34,14 +34,41 @@ def positive_fee_rate(value: str) -> float:
     return fee_rate
 
 
-def select_utxo(utxos: list[dict], index: int | None = None) -> dict:
-    """Select an explicit UTXO or default to the largest available one."""
+def select_utxo(
+    utxos: list[dict], index: int | None = None, allow_unconfirmed: bool = False
+) -> dict:
+    """Select an explicit UTXO or default to the largest confirmed one.
+
+    Unconfirmed UTXOs are skipped by default: re-spending your own unconfirmed
+    change is treated as an RBF replacement by the mempool and needs a higher
+    fee. Pass allow_unconfirmed to lift that restriction.
+    """
     if not utxos:
         raise ValueError("no UTXOs available")
+
+    def is_confirmed(utxo: dict) -> bool:
+        # Assume spendable when the provider gives no status information
+        return utxo.get("status", {}).get("confirmed", True)
+
     if index is not None:
         if index < 0 or index >= len(utxos):
             raise IndexError(f"UTXO index must be between 0 and {len(utxos) - 1}")
-        return utxos[index]
+        utxo = utxos[index]
+        if not allow_unconfirmed and not is_confirmed(utxo):
+            raise ValueError(
+                f"UTXO {index} is unconfirmed - wait for a confirmation or pass "
+                "--spend-unconfirmed (re-spending unconfirmed change triggers RBF rules)"
+            )
+        return utxo
+
+    confirmed = [utxo for utxo in utxos if is_confirmed(utxo)]
+    if confirmed:
+        return max(confirmed, key=lambda utxo: utxo["value"])
+    if not allow_unconfirmed:
+        raise ValueError(
+            "only unconfirmed UTXOs available - wait for a confirmation or pass "
+            "--spend-unconfirmed (re-spending unconfirmed change triggers RBF rules)"
+        )
     return max(utxos, key=lambda utxo: utxo["value"])
 
 
@@ -217,6 +244,12 @@ Environment Variables:
         dest="utxo_index",
         type=int,
         help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--spend-unconfirmed",
+        action="store_true",
+        help="Allow spending unconfirmed UTXOs. Re-spending your own unconfirmed "
+        "change triggers RBF replacement rules and needs a higher fee",
     )
     parser.add_argument(
         "--large",
@@ -543,7 +576,11 @@ def main(argv: list[str] | None = None):
         extra_prev_tx = None
         if p2wsh_amount < 800:  # rough threshold: fee ~270 + dust 546
             if utxos:
-                extra_utxo = utxos[0]
+                # Prefer a confirmed UTXO for consolidation (RBF-safe)
+                extra_utxo = next(
+                    (u for u in utxos if u.get("status", {}).get("confirmed", True)),
+                    utxos[0],
+                )
                 print(
                     f"\n  P2WSH output ({p2wsh_amount} sats) too small for fee+change alone."
                 )
@@ -612,9 +649,12 @@ def main(argv: list[str] | None = None):
 
     # Select UTXO
     try:
-        selected_utxo = select_utxo(utxos, args.utxo_index)
+        selected_utxo = select_utxo(utxos, args.utxo_index, args.spend_unconfirmed)
     except IndexError as e:
         print(f"✗ Invalid UTXO index: {e}")
+        return
+    except ValueError as e:
+        print(f"✗ {e}")
         return
 
     print(f"\n✓ Using UTXO: {selected_utxo['txid']}:{selected_utxo['vout']}")
