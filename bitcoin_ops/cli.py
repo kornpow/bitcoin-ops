@@ -7,6 +7,7 @@ import requests
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import RequestException
 
+from .electrum import ElectrumClient
 from .errors import BitcoinOpsError
 from .providers import BlockchainProvider
 from .transactions import OPReturnTransactionBuilder, decode_op_return_script
@@ -44,6 +45,19 @@ def confirm_mainnet_broadcast(network: str, assume_yes: bool = False) -> bool:
         return input("Type 'yes' to confirm: ").strip().lower() == "yes"
     except EOFError:
         return False
+
+
+def broadcast_via_electrum(client: ElectrumClient, tx_hex: str) -> str | None:
+    """Broadcast a raw transaction through an Electrum server. Returns txid."""
+    print(f"\n⌛ Broadcasting via Electrum server {client.host}:{client.port}...")
+    try:
+        txid = client.broadcast(tx_hex)
+    except BitcoinOpsError as exc:
+        print(f"\n✗ Electrum broadcast failed: {exc}")
+        return None
+    print("\n✓ Broadcast successful via Electrum!")
+    print(f"  TXID: {txid}")
+    return txid
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -250,6 +264,13 @@ Environment Variables:
         "--rpc-only",
         action="store_true",
         help="Use ONLY local Bitcoin Core RPC (scantxoutset for UTXO discovery, slower but no external API)",
+    )
+    parser.add_argument(
+        "--electrum",
+        type=str,
+        metavar="HOST[:PORT]",
+        help="Broadcast via an Electrum server (e.g. 192.168.1.50:50001; default port 50001). "
+        "Broadcasts through your own node - no third-party API needed",
     )
 
     return parser
@@ -553,24 +574,34 @@ def main(argv: list[str] | None = None):
             if not confirm_mainnet_broadcast(args.network, args.yes):
                 print("Broadcast cancelled")
                 return
-            broadcast_url = utxo_mgr.broadcast_url
-            print("\n⌛ Broadcasting to mempool.space...")
-            try:
-                response = http.post(broadcast_url, data=tx_hex, timeout=10)
-                if response.status_code == 200:
-                    txid = response.text.strip()
-                    print("\n✓ Broadcast successful!")
-                    print(f"  TXID: {txid}")
+            if args.electrum:
+                txid = broadcast_via_electrum(
+                    ElectrumClient.parse_url(args.electrum), tx_hex
+                )
+                if txid:
                     if args.network == "test":
                         print(f"  View: https://mempool.space/testnet/tx/{txid}")
                     else:
                         print(f"  View: https://mempool.space/tx/{txid}")
-                else:
-                    print(
-                        f"\n✗ Broadcast failed! Status {response.status_code}: {response.text}"
-                    )
-            except RequestException as e:
-                print(f"\n✗ Network error during broadcast: {e}")
+            else:
+                broadcast_url = utxo_mgr.broadcast_url
+                print("\n⌛ Broadcasting to mempool.space...")
+                try:
+                    response = http.post(broadcast_url, data=tx_hex, timeout=10)
+                    if response.status_code == 200:
+                        txid = response.text.strip()
+                        print("\n✓ Broadcast successful!")
+                        print(f"  TXID: {txid}")
+                        if args.network == "test":
+                            print(f"  View: https://mempool.space/testnet/tx/{txid}")
+                        else:
+                            print(f"  View: https://mempool.space/tx/{txid}")
+                    else:
+                        print(
+                            f"\n✗ Broadcast failed! Status {response.status_code}: {response.text}"
+                        )
+                except RequestException as e:
+                    print(f"\n✗ Network error during broadcast: {e}")
         else:
             if args.network == "test":
                 print(
@@ -703,14 +734,25 @@ def main(argv: list[str] | None = None):
     print("\n" + "=" * 80)
 
     # Broadcast if requested
-    if args.broadcast or args.rpc_url or args.rpc_user:
+    if args.broadcast or args.electrum or args.rpc_url or args.rpc_user:
         if not confirm_mainnet_broadcast(args.network, args.yes):
             print("Broadcast cancelled")
             return
         # Determine broadcast method
         use_rpc = args.rpc_url or args.rpc_user
 
-        if use_rpc:
+        if args.electrum and not use_rpc:
+            txid = broadcast_via_electrum(
+                ElectrumClient.parse_url(args.electrum), tx_hex
+            )
+            if txid:
+                if args.network == "test":
+                    print("\n  View on mempool.space:")
+                    print(f"  https://mempool.space/testnet/tx/{txid}")
+                else:
+                    print("\n  View on mempool.space:")
+                    print(f"  https://mempool.space/tx/{txid}")
+        elif use_rpc:
             # Broadcast to local Bitcoin Core node via RPC
             print("\n⌛ Broadcasting transaction to Bitcoin Core RPC...")
 
@@ -838,6 +880,7 @@ def main(argv: list[str] | None = None):
         if args.network == "test":
             print("\n📡 Broadcast options:")
             print("   • Run with -x to use mempool.space")
+            print("   • Run with --electrum HOST[:PORT] to use an Electrum server")
             print("   • Run with --rpc-user/--rpc-password to use local Bitcoin Core")
             print(
                 "   • Or manually paste hex at: https://mempool.space/testnet/tx/push"
