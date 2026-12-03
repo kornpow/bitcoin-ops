@@ -9,7 +9,7 @@ from requests.exceptions import RequestException
 
 from .errors import BitcoinOpsError
 from .providers import BlockchainProvider
-from .transactions import OPReturnTransactionBuilder
+from .transactions import OPReturnTransactionBuilder, decode_op_return_script
 from .wallet import WalletManager
 
 
@@ -372,42 +372,18 @@ def main(argv: list[str] | None = None):
                 # Decode OP_RETURN data
                 script_hex = tx["vout"]["scriptpubkey"]
                 try:
-                    # Skip OP_RETURN opcode (6a) and get the data
-                    # Handle different push opcodes
-                    if script_hex[:2] == "6a":
-                        script_bytes = bytes.fromhex(script_hex)
+                    data = decode_op_return_script(script_hex)
+                    if data is not None:
+                        # Try to decode as UTF-8
+                        try:
+                            decoded = data.decode("utf-8")
+                            print(f'    Data: "{decoded}"')
+                        except UnicodeDecodeError:
+                            print(f"    Data (hex): {data.hex()}")
 
-                        # Determine data location based on push opcode
-                        if len(script_bytes) > 1:
-                            second_byte = script_bytes[1]
-
-                            if second_byte <= 75:
-                                # Direct push (0x01-0x4b)
-                                data_start = 2
-                                data_len = second_byte
-                            elif second_byte == 0x4C:
-                                # OP_PUSHDATA1
-                                data_start = 3
-                                data_len = script_bytes[2]
-                            elif second_byte == 0x4D:
-                                # OP_PUSHDATA2
-                                data_start = 4
-                                data_len = int.from_bytes(script_bytes[2:4], "little")
-                            else:
-                                # Unknown format
-                                data_start = 2
-                                data_len = len(script_bytes) - 2
-
-                            data = script_bytes[data_start : data_start + data_len]
-
-                            # Try to decode as UTF-8
-                            try:
-                                decoded = data.decode("utf-8")
-                                print(f'    Data: "{decoded}"')
-                            except UnicodeDecodeError:
-                                print(f"    Data (hex): {data.hex()}")
-
-                            print(f"    Data length: {len(data)} bytes")
+                        print(f"    Data length: {len(data)} bytes")
+                    else:
+                        print("    Data: (unrecognized script format)")
                 except Exception as e:
                     print(f"    Data: (could not decode: {e})")
 
@@ -523,6 +499,12 @@ def main(argv: list[str] | None = None):
         if not prev_tx:
             print("✗ Failed to fetch P2WSH transaction")
             return
+        if p2wsh_vout < 0 or p2wsh_vout >= len(prev_tx.vout):
+            print(
+                f"✗ ERROR: Output index {p2wsh_vout} is outside the previous transaction "
+                f"(has {len(prev_tx.vout)} output(s))"
+            )
+            return
         p2wsh_amount = prev_tx.vout[p2wsh_vout].value
         print(f"  Amount: {p2wsh_amount} sats")
 
@@ -571,10 +553,7 @@ def main(argv: list[str] | None = None):
             if not confirm_mainnet_broadcast(args.network, args.yes):
                 print("Broadcast cancelled")
                 return
-            if args.network == "test":
-                broadcast_url = "https://mempool.space/testnet/api/tx"
-            else:
-                broadcast_url = "https://mempool.space/api/tx"
+            broadcast_url = utxo_mgr.broadcast_url
             print("\n⌛ Broadcasting to mempool.space...")
             try:
                 response = http.post(broadcast_url, data=tx_hex, timeout=10)
@@ -820,10 +799,7 @@ def main(argv: list[str] | None = None):
             # Broadcast to mempool.space
             print("\n⌛ Broadcasting transaction to mempool.space...")
 
-            if args.network == "test":
-                broadcast_url = "https://mempool.space/testnet/api/tx"
-            else:
-                broadcast_url = "https://mempool.space/api/tx"
+            broadcast_url = utxo_mgr.broadcast_url
 
             try:
                 response = http.post(broadcast_url, data=tx_hex, timeout=10)

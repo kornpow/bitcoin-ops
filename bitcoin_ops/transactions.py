@@ -7,6 +7,45 @@ from embit.transaction import Transaction, TransactionInput, TransactionOutput, 
 
 from .wallet import WalletManager
 
+# Push opcodes
+OP_0 = 0x00
+OP_PUSHDATA1 = 0x4C
+OP_PUSHDATA2 = 0x4D
+OP_RETURN = 0x6A
+
+
+def decode_op_return_script(script_hex: str) -> bytes | None:
+    """Extract the data payload from a serialized OP_RETURN scriptPubKey.
+
+    Accepts the hex string used by mempool-compatible APIs. Returns the pushed
+    data bytes, or None when the script is not a parseable OP_RETURN output.
+    """
+    try:
+        script_bytes = bytes.fromhex(script_hex)
+    except ValueError:
+        return None
+
+    if len(script_bytes) < 2 or script_bytes[0] != OP_RETURN:
+        return None
+
+    opcode = script_bytes[1]
+    if opcode <= 75:
+        # Direct push: OP_RETURN <len> <data> (opcode 0x00 pushes an empty vector)
+        data_start, data_len = 2, opcode
+    elif opcode == OP_PUSHDATA1:
+        if len(script_bytes) < 3:
+            return None
+        data_start, data_len = 3, script_bytes[2]
+    elif opcode == OP_PUSHDATA2:
+        if len(script_bytes) < 4:
+            return None
+        data_start = 4
+        data_len = int.from_bytes(script_bytes[2:4], "little")
+    else:
+        return None
+
+    return script_bytes[data_start : data_start + data_len]
+
 
 class OPReturnTransactionBuilder:
     """Builds and signs OP_RETURN transactions"""
@@ -23,15 +62,17 @@ class OPReturnTransactionBuilder:
         # For data 76-255 bytes: OP_RETURN OP_PUSHDATA1 <length> <data>
         # For data 256-65535 bytes: OP_RETURN OP_PUSHDATA2 <length_2bytes_LE> <data>
         if len(data) <= 75:
-            op_return_script_bytes = bytes([0x6A, len(data)]) + data
+            op_return_script_bytes = bytes([OP_RETURN, len(data)]) + data
         elif len(data) <= 255:
             # OP_PUSHDATA1 (0x4c) for data 76-255 bytes
-            op_return_script_bytes = bytes([0x6A, 0x4C, len(data)]) + data
+            op_return_script_bytes = bytes([OP_RETURN, OP_PUSHDATA1, len(data)]) + data
         elif len(data) <= 65535:
             # OP_PUSHDATA2 (0x4d) for data 256-65535 bytes
             # Length is encoded as 2 bytes in little-endian
             length_bytes = len(data).to_bytes(2, byteorder="little")
-            op_return_script_bytes = bytes([0x6A, 0x4D]) + length_bytes + data
+            op_return_script_bytes = (
+                bytes([OP_RETURN, OP_PUSHDATA2]) + length_bytes + data
+            )
         else:
             raise ValueError(f"OP_RETURN data too large: {len(data)} bytes (max 65535)")
 
@@ -101,7 +142,9 @@ class OPReturnTransactionBuilder:
             )
 
         # Create transaction
-        tx = Transaction(version=2, locktime=0)
+        # NOTE: pass explicit lists - embit's Transaction uses mutable default
+        # arguments (vin=[], vout=[]) that are shared between instances.
+        tx = Transaction(version=2, vin=[], vout=[], locktime=0)
 
         # Add input
         txin = TransactionInput(bytes.fromhex(utxo_txid), utxo_vout)
@@ -231,8 +274,9 @@ class OPReturnTransactionBuilder:
             value=p2wsh_amount, script_pubkey=p2wsh_script
         )
 
-        # Create the spending transaction
-        tx = Transaction(version=2, locktime=0)
+        # Create the spending transaction (explicit lists: embit shares
+        # mutable default vin/vout lists between Transaction instances)
+        tx = Transaction(version=2, vin=[], vout=[], locktime=0)
 
         # Input 0: the P2WSH output being spent (reveals the data)
         txin_p2wsh = TransactionInput(bytes.fromhex(p2wsh_txid), p2wsh_vout)

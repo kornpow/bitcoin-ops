@@ -1,0 +1,203 @@
+"""Tests for transaction building, signing, and OP_RETURN decoding."""
+
+import pytest
+from embit import ec, script
+from embit.transaction import Transaction, TransactionOutput
+
+from bitcoin_ops.providers import BlockchainProvider
+from bitcoin_ops.transactions import OPReturnTransactionBuilder, decode_op_return_script
+from bitcoin_ops.wallet import WalletManager
+
+TEST_KEY = "01" * 32
+
+
+@pytest.fixture
+def wallet():
+    wallet = WalletManager(network_name="test")
+    wallet.priv_key = ec.PrivateKey(bytes.fromhex(TEST_KEY))
+    wallet.pub_key = wallet.priv_key.get_public_key()
+    return wallet
+
+
+@pytest.fixture
+def builder(wallet):
+    return OPReturnTransactionBuilder(wallet)
+
+
+def funded_prev_tx(builder, value=50_000):
+    """Build a fake previous transaction paying to the wallet's P2WPKH."""
+    return Transaction(
+        vout=[
+            TransactionOutput(
+                value=value, script_pubkey=script.p2wpkh(builder.wallet.pub_key)
+            )
+        ]
+    )
+
+
+def p2wpkh_script_code(pub_key) -> script.Script:
+    """BIP143 scriptCode for a P2WPKH input (not the witness program)."""
+    return script.p2pkh(pub_key)
+
+
+class TestDecodeOpReturnScript:
+    def test_direct_push(self):
+        data = b"Hello Bitcoin!"
+        assert (
+            decode_op_return_script((b"\x6a" + bytes([len(data)]) + data).hex()) == data
+        )
+
+    def test_empty_push(self):
+        assert decode_op_return_script("6a00") == b""
+
+    def test_pushdata1(self):
+        data = b"x" * 76
+        encoded = b"\x6a\x4c" + bytes([len(data)]) + data
+        assert decode_op_return_script(encoded.hex()) == data
+
+    def test_pushdata2(self):
+        data = b"y" * 256
+        encoded = b"\x6a\x4d" + len(data).to_bytes(2, "little") + data
+        assert decode_op_return_script(encoded.hex()) == data
+
+    def test_truncated_pushdata2_returns_none(self):
+        assert decode_op_return_script("6a4d01") is None
+
+    def test_non_op_return_returns_none(self):
+        assert decode_op_return_script("0014" + "ab" * 20) is None
+
+    def test_invalid_hex_returns_none(self):
+        assert decode_op_return_script("zz") is None
+
+    def test_op_return_without_push_returns_none(self):
+        assert decode_op_return_script("6a") is None
+
+    def test_roundtrip_with_builder(self, builder):
+        for size in (10, 75, 80, 200):
+            data = b"a" * size
+            encoded = builder._create_op_return_script(data).data.hex()
+            assert decode_op_return_script(encoded) == data
+
+
+class TestSignAndVerify:
+    def test_signed_p2wpkh_input_has_valid_signature(self, builder):
+        value = 50_000
+        prev_tx = funded_prev_tx(builder, value)
+        tx = builder.create_transaction("11" * 32, 0, value, [b"test data"], prev_tx)
+        final_tx = builder.sign_transaction(
+            tx, "11" * 32, 0, prev_tx.vout[0], witness_data=None
+        )
+
+        # Witness present with [signature, pubkey]
+        assert len(final_tx.vin[0].witness.items) == 2
+        sig, _pub = final_tx.vin[0].witness.items
+
+        # Cryptographically verify the signature against the BIP143 sighash
+        script_code = p2wpkh_script_code(builder.wallet.pub_key)
+        msg_hash = final_tx.sighash_segwit(0, script_code, value)
+        signature = ec.Signature.parse(sig[:-1])  # strip sighash byte
+        assert builder.wallet.pub_key.verify(signature, msg_hash)
+
+    def test_signed_transaction_serializes_and_reparses(self, builder):
+        value = 50_000
+        prev_tx = funded_prev_tx(builder, value)
+        tx = builder.create_transaction("22" * 32, 0, value, [b"data"], prev_tx)
+        final_tx = builder.sign_transaction(tx, "22" * 32, 0, prev_tx.vout[0])
+
+        reparsed = Transaction.parse(bytes.fromhex(final_tx.to_string()))
+        assert reparsed.txid() == final_tx.txid()
+        assert reparsed.is_segwit
+
+
+class TestWitnessDataStorage:
+    def test_witness_script_embeds_data(self, builder):
+        data = b"my secret data"
+        ws = builder.create_witness_script(data)
+        assert ws.data.endswith(b"\x75\x21" + builder.wallet.pub_key.sec() + b"\xac")
+        assert data in ws.data
+
+    def test_transaction_with_witness_data_has_p2wsh_output(self, builder):
+        value = 50_000
+        prev_tx = funded_prev_tx(builder, value)
+        witness_data = b"witness payload"
+        tx = builder.create_transaction(
+            "33" * 32, 0, value, [], prev_tx, witness_data=witness_data
+        )
+
+        p2wsh_outputs = [
+            out for out in tx.vout if out.script_pubkey.data.startswith(b"\x00\x20")
+        ]
+        assert len(p2wsh_outputs) == 1
+        expected = script.p2wsh(builder.create_witness_script(witness_data))
+        assert p2wsh_outputs[0].script_pubkey.data == expected.data
+        assert p2wsh_outputs[0].value == 330  # P2WSH dust limit
+
+
+class TestTransactionIndependence:
+    def test_transactions_do_not_share_vin_vout_lists(self, builder):
+        """Regression test: embit's Transaction uses mutable default arguments,
+        so creating a second transaction must not inherit the first one's
+        inputs/outputs."""
+        prev_tx = funded_prev_tx(builder, 50_000)
+        tx1 = builder.create_transaction("77" * 32, 0, 50_000, [b"first"], prev_tx)
+        assert len(tx1.vin) == 1
+
+        tx2 = builder.create_transaction("88" * 32, 0, 50_000, [b"second"], prev_tx)
+        assert len(tx2.vin) == 1
+        assert len(tx2.vout) == len(tx1.vout)
+        assert tx1.vin[0].txid.hex() == "77" * 32
+        assert tx2.vin[0].txid.hex() == "88" * 32
+        assert tx1.txid() != tx2.txid()
+
+        # The previously built transaction is unchanged by building tx2
+        assert len(tx1.vin) == 1
+        assert tx1.txid() == Transaction.parse(bytes.fromhex(tx1.to_string())).txid()
+
+
+class TestSpendP2WSH:
+    def test_spend_reveals_witness_script_and_verifies(self, builder):
+        witness_data = b"reveal me"
+        ws = builder.create_witness_script(witness_data)
+        amount = 5_000
+
+        tx = builder.spend_p2wsh_transaction("44" * 32, 0, amount, witness_data)
+
+        # Witness stack is [sig, witness_script] and contains the data
+        assert len(tx.vin[0].witness.items) == 2
+        sig, witness_script = tx.vin[0].witness.items
+        assert witness_script == ws.data
+        assert witness_data in witness_script
+
+        # Cryptographically verify the P2WSH input signature
+        # (BIP143 scriptCode for P2WSH is the witness script itself)
+        msg_hash = tx.sighash_segwit(0, ws, amount)
+        signature = ec.Signature.parse(sig[:-1])  # strip sighash byte
+        assert builder.wallet.pub_key.verify(signature, msg_hash)
+
+    def test_spend_consolidates_extra_utxo_when_too_small(self, builder):
+        witness_data = b"tiny"
+        tx = builder.spend_p2wsh_transaction(
+            "55" * 32,
+            0,
+            300,  # below fee+dust threshold
+            witness_data,
+            extra_utxo={"txid": "66" * 32, "vout": 0, "value": 20_000},
+            extra_prev_tx=funded_prev_tx(builder, 20_000),
+        )
+        assert len(tx.vin) == 2
+        assert len(tx.vin[1].witness.items) == 2  # P2WPKH input also signed
+
+
+class TestProviderBroadcastUrl:
+    def test_default_broadcast_url_matches_network(self):
+        assert (
+            BlockchainProvider("test").broadcast_url
+            == "https://mempool.space/testnet/api/tx"
+        )
+        assert (
+            BlockchainProvider("main").broadcast_url == "https://mempool.space/api/tx"
+        )
+
+    def test_custom_api_base_is_used_for_broadcast(self):
+        provider = BlockchainProvider("test", api_base="https://example.test/api")
+        assert provider.broadcast_url == "https://example.test/api/tx"

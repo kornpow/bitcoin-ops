@@ -32,6 +32,11 @@ class BlockchainProvider:
         )
         self.api_base = (api_base or default_api_base).rstrip("/")
 
+    @property
+    def broadcast_url(self) -> str:
+        """URL for broadcasting raw transaction hex via the API provider."""
+        return f"{self.api_base}/tx"
+
     def _rpc_call(self, method: str, params: list, timeout: int = 10) -> Any:
         """Make an RPC call to Bitcoin Core"""
         if not self.rpc_url:
