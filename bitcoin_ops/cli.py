@@ -1,6 +1,7 @@
 """Command-line interface for bitcoin-ops."""
 
 import argparse
+import contextlib
 import os
 
 import requests
@@ -186,6 +187,252 @@ def broadcast_via_electrum(client: ElectrumClient, tx_hex: str) -> str | None:
     print("\n✓ Broadcast successful via Electrum!")
     print(f"  TXID: {txid}")
     return txid
+
+
+def broadcast_tx(
+    http, utxo_mgr, tx_hex: str, network: str, electrum: str | None = None
+) -> str | None:
+    """Broadcast raw tx hex via Electrum (if configured) or the mempool API."""
+    if electrum:
+        txid = broadcast_via_electrum(ElectrumClient.parse_url(electrum), tx_hex)
+        if txid:
+            print(f"  View: {tx_url(network, txid)}")
+        return txid
+
+    print("\n⌛ Broadcasting via mempool.space API...")
+    try:
+        response = http.post(utxo_mgr.broadcast_url, data=tx_hex, timeout=10)
+        if response.status_code == 200:
+            txid = response.text.strip()
+            print(f"\n✓ Broadcast successful!\n  TXID: {txid}")
+            print(f"  View: {tx_url(network, txid)}")
+            return txid
+        print(f"\n✗ Broadcast failed! Status {response.status_code}: {response.text}")
+    except RequestException as e:
+        print(f"\n✗ Network error during broadcast: {e}")
+    return None
+
+
+def write_pqsb_lock_file(path: str, lock_json: dict) -> None:
+    """Persist a PQSB vault file (contains secrets) with tight permissions."""
+    import json
+    import stat
+
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(lock_json, f, indent=1)
+    with contextlib.suppress(OSError):
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def handle_pqsb(args, wallet_mgr, utxo_mgr, http, fee_rate) -> None:
+    """Handle --pqsb-lock and --pqsb-spend modes."""
+    from .pqsb import (
+        build_funding_transaction,
+        build_spend_transaction,
+        create_lock,
+        load_qsb2,
+        resolve_pqsb_dir,
+    )
+
+    try:
+        p2wsh_pins, qsb_tx, model = load_qsb2(args.pqsb_dir)
+    except BitcoinOpsError as exc:
+        print(f"✗ {exc}")
+        return
+    print(f"✓ PQSB implementation loaded from {resolve_pqsb_dir(args.pqsb_dir)}")
+
+    # ---------------- lock mode ----------------
+    if args.pqsb_lock:
+        try:
+            lock_json, address = create_lock(
+                p2wsh_pins, args.pqsb_level, args.pqsb_test_limits, args.network
+            )
+        except BitcoinOpsError as exc:
+            print(f"✗ {exc}")
+            return
+
+        lock_path = args.pqsb_lock_file or f"pqsb-vault-{args.pqsb_level}.json"
+        lock_path = os.path.abspath(os.path.expanduser(lock_path))
+        if os.path.exists(lock_path):
+            print(f"✗ {lock_path} exists: one file a lock, and a lock is funded once")
+            return
+        write_pqsb_lock_file(lock_path, lock_json)
+
+        lock_script = bytes.fromhex(lock_json["script"])
+        print(f"\n🔒 PQSB vault created: {lock_path} (contains secrets - keep it safe)")
+        print(
+            f"  Level: {args.pqsb_level} bits"
+            + (
+                " (TEST LIMITS: almost no security - testnet dust only!)"
+                if args.pqsb_test_limits
+                else ""
+            )
+        )
+        print(
+            f"  Lock script: {len(lock_script)} bytes, {len(lock_json['scalars'])} commitments, "
+            f"{lock_json['pins']} pinned positions"
+        )
+        print(f"  Funding address: {address}")
+        if not args.amount:
+            print(f"\n  Fund it with: --amount <sats> (or send manually to {address})")
+
+        if not args.amount:
+            return
+
+        # Fund the vault from the wallet with a normal P2WPKH -> P2WSH payment
+        print(f"\n⌛ Funding vault with {args.amount} sats...")
+        try:
+            utxos = utxo_mgr.fetch_utxos(wallet_mgr.address)
+        except Exception as e:
+            print(f"✗ Error fetching UTXOs: {e}")
+            return
+
+        def required_for(n_inputs: int) -> int:
+            vsize = 10 + 68 * n_inputs + (9 + 34) + 31
+            return args.amount + max(1, int(fee_rate * vsize))
+
+        try:
+            selected = select_utxos_for_amount(
+                utxos, required_for, args.spend_unconfirmed
+            )
+            tx_inputs = []
+            for u in selected:
+                prev_tx = utxo_mgr.fetch_transaction(u["txid"])
+                if not prev_tx:
+                    print(f"✗ Failed to fetch previous transaction {u['txid']}")
+                    return
+                tx_inputs.append(
+                    {
+                        "txid": u["txid"],
+                        "vout": u["vout"],
+                        "value": u["value"],
+                        "prev_tx": prev_tx,
+                    }
+                )
+            builder = OPReturnTransactionBuilder(wallet_mgr, fee_rate=fee_rate)
+            tx = build_funding_transaction(builder, lock_script, tx_inputs, args.amount)
+            final_tx = builder.sign_transaction_multi(
+                tx, [inp["prev_tx"].vout[inp["vout"]] for inp in tx_inputs]
+            )
+        except (ValueError, IndexError, BitcoinOpsError) as e:
+            print(f"✗ {e}")
+            return
+
+        if args.dry_run:
+            print("\n🔍 Dry run - funding transaction was NOT broadcast:")
+            for line in describe_transaction(
+                final_tx,
+                network=args.network,
+                prev_outputs=[inp["prev_tx"].vout[inp["vout"]] for inp in tx_inputs],
+            ):
+                print(f"  {line}")
+            return
+
+        if not confirm_mainnet_broadcast(args.network, args.yes):
+            print("Broadcast cancelled")
+            return
+        txid = broadcast_tx(
+            http, utxo_mgr, final_tx.to_string(), args.network, args.electrum
+        )
+        if txid:
+            print("\n📝 Once the funding confirms, spend the vault with:")
+            print(f"  bitcoin-ops --pqsb-spend {lock_path} --to <address> [-x]")
+        return
+
+    # ---------------- spend mode ----------------
+    lock_file = os.path.abspath(os.path.expanduser(args.pqsb_spend))
+    if not os.path.exists(lock_file):
+        print(f"✗ PQSB lock file not found: {lock_file}")
+        return
+    import json
+
+    with open(lock_file) as f:
+        lock_json = json.load(f)
+    if lock_json.get("spent_by"):
+        print(
+            f"✗ This lock already has a spend ({lock_json['spent_by']}). "
+            "A second would reveal more openings."
+        )
+        return
+
+    network = lock_json.get("network", "test")
+    if is_testnet(args.network) and network == "main":
+        print("✗ Lock file is for mainnet but --network is a test network")
+        return
+    lock_script = bytes.fromhex(lock_json["script"])
+    lock_address = p2wsh_pins.p2wsh_address(network, lock_script)
+    print(f"\n🔓 Spending PQSB vault {lock_file}")
+    print(f"  Lock address: {lock_address}")
+
+    # Discover the funding UTXO
+    print("\n⌛ Looking for the vault's funding UTXO...")
+    funding_utxos = utxo_mgr.fetch_utxos(lock_address)
+    confirmed = [u for u in funding_utxos if u.get("status", {}).get("confirmed")]
+    if not confirmed:
+        print(
+            "✗ No confirmed funding UTXO found for the vault "
+            "(wait for the funding transaction to confirm)"
+        )
+        return
+    funding = max(confirmed, key=lambda u: u["value"])
+    outpoint = f"{funding['txid']}:{funding['vout']}"
+    amount = funding["value"]
+    print(f"  Found: {outpoint} ({amount} sats)")
+
+    dest = args.to or wallet_mgr.address
+    dest_script = qsb_tx.script_of_address(dest, network)
+
+    # Fee from the vault's worst-case vsize at the selected rate
+    try:
+        lock = p2wsh_pins.from_json(lock_json)
+        vsize_max = lock.spend_vsize(dest_script)
+    except Exception as e:
+        print(f"✗ Cannot size the spend: {e}")
+        return
+    fee = max(1, int(fee_rate * vsize_max))
+    print(f"  Spend vsize ≤ {vsize_max:,} vB, fee {fee} sats at {fee_rate} sat/vB")
+    if amount - fee < 330:
+        print(f"✗ Funding of {amount} sats too small for fee {fee} + payout dust")
+        return
+
+    python_solver = args.pqsb_python_solver or args.pqsb_test_limits
+    try:
+        tx_hex, vsize = build_spend_transaction(
+            p2wsh_pins,
+            qsb_tx,
+            model,
+            lock_json,
+            outpoint,
+            amount,
+            dest,
+            fee,
+            python_solver=python_solver,
+        )
+    except BitcoinOpsError as exc:
+        print(f"✗ {exc}")
+        return
+    except SystemExit as exc:  # qsb2 uses SystemExit for user errors
+        print(f"✗ PQSB error: {exc}")
+        return
+
+    print(f"\n✓ PQSB spend built: {vsize:,} vB (model-checked against the lock script)")
+    txid = None
+    if args.dry_run:
+        spend_tx = qsb_tx.parse_tx(bytes.fromhex(tx_hex))
+        print("\n🔍 Dry run - spend was NOT broadcast:")
+        for line in describe_transaction(spend_tx, network=args.network):
+            print(f"  {line}")
+    else:
+        if not confirm_mainnet_broadcast(args.network, args.yes):
+            print("Broadcast cancelled")
+            return
+        txid = broadcast_tx(http, utxo_mgr, tx_hex, args.network, args.electrum)
+
+    if txid:
+        lock_json["spent_by"] = txid
+        write_pqsb_lock_file(lock_file, lock_json)
+        print(f"  Recorded in {lock_file}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -421,6 +668,56 @@ Environment Variables:
         "Broadcasts through your own node - no third-party API needed",
     )
 
+    # --- PQSB (post-quantum) flags ---
+    parser.add_argument(
+        "--pqsb-lock",
+        action="store_true",
+        help="Create a PQSB vault (Practical Quantum Safe Bitcoin, EspressoSystems/PQSB) "
+        "and optionally fund it with --amount. Experimental and unaudited!",
+    )
+    parser.add_argument(
+        "--pqsb-spend",
+        metavar="LOCKFILE",
+        help="Spend a funded PQSB vault created by --pqsb-lock",
+    )
+    parser.add_argument(
+        "--pqsb-level",
+        type=int,
+        default=80,
+        help="PQSB classical forgery target in bits (SegWit levels: 64, 72, 80, 87, 88, 95; default 80)",
+    )
+    parser.add_argument(
+        "--pqsb-test-limits",
+        action="store_true",
+        help="Use PQSB test limits (fast pure-Python signing, almost NO security; testnet only)",
+    )
+    parser.add_argument(
+        "--pqsb-python-solver",
+        action="store_true",
+        help="Force the pure-Python PQSB puzzle solver (slow at real levels; test limits only)",
+    )
+    parser.add_argument(
+        "--pqsb-dir",
+        metavar="PATH",
+        help="Clone of EspressoSystems/PQSB (default: ~/PQSB, or PQSB_DIR)",
+    )
+    parser.add_argument(
+        "--amount",
+        type=int,
+        metavar="SATS",
+        help="Amount in satoshis (PQSB lock funding)",
+    )
+    parser.add_argument(
+        "--to",
+        metavar="ADDR",
+        help="Destination address (PQSB spend payout)",
+    )
+    parser.add_argument(
+        "--pqsb-lock-file",
+        metavar="PATH",
+        help="Where to write the PQSB vault file (default: pqsb-vault-<level>.json)",
+    )
+
     return parser
 
 
@@ -511,6 +808,11 @@ def main(argv: list[str] | None = None):
             utxo_mgr._print_txindex_warning()
             return
         print("  ✓ txindex is enabled")
+
+    # PQSB modes (post-quantum vault lock/spend)
+    if args.pqsb_lock or args.pqsb_spend:
+        handle_pqsb(args, wallet_mgr, utxo_mgr, http, fee_rate)
+        return
 
     # Check if history mode
     if args.history:

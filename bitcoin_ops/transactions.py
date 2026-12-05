@@ -262,6 +262,74 @@ class OPReturnTransactionBuilder:
 
         return tx
 
+    def create_payment_transaction_multi(
+        self,
+        inputs: list[dict],
+        dest_script_pubkey,
+        amount: int,
+    ) -> Transaction:
+        """Pay `amount` sats to dest_script_pubkey, change back to the wallet.
+
+        Same input validation and fee model as create_transaction_multi.
+        """
+        if not inputs:
+            raise ValueError("at least one input is required")
+        if self.fee_rate <= 0:
+            raise ValueError("fee rate must be greater than zero")
+        if amount < 546:
+            raise ValueError("payment amount is below the 546-sat dust limit")
+
+        for utxo in inputs:
+            prev_tx: Transaction = utxo["prev_tx"]
+            if len(utxo["txid"]) != 64:
+                raise ValueError(
+                    "UTXO transaction ID must be 64 hexadecimal characters"
+                )
+            if utxo["vout"] < 0 or utxo["vout"] >= len(prev_tx.vout):
+                raise IndexError(
+                    "UTXO output index is outside the previous transaction"
+                )
+            if prev_tx.vout[utxo["vout"]].value != utxo["value"]:
+                raise ValueError(
+                    "UTXO amount does not match the previous transaction output"
+                )
+
+        tx = Transaction(version=2, vin=[], vout=[], locktime=0)
+        for utxo in inputs:
+            tx.vin.append(TransactionInput(bytes.fromhex(utxo["txid"]), utxo["vout"]))
+        tx.vout.append(
+            TransactionOutput(value=amount, script_pubkey=dest_script_pubkey)
+        )
+
+        n_inputs = len(inputs)
+        total_input = sum(utxo["value"] for utxo in inputs)
+        dest_size = 9 + len(dest_script_pubkey.data)
+
+        def estimated_fee(with_change: bool) -> int:
+            change_size = 31 if with_change else 0
+            vsize = 10 + 68 * n_inputs + dest_size + change_size
+            return max(1, int(self.fee_rate * vsize))
+
+        fee = estimated_fee(with_change=True)
+        change_amount = total_input - amount - fee
+        if change_amount < 546:
+            fee = estimated_fee(with_change=False)
+            change_amount = total_input - amount - fee
+            if change_amount < 0:
+                raise ValueError(
+                    f"insufficient input value: {total_input} sats cannot cover "
+                    f"payment ({amount} sats) and fee ({fee} sats)"
+                )
+            if change_amount > 0:
+                print(f"⚠️  Change ({change_amount} sats) below dust - added to fee")
+        else:
+            change_script = script.p2wpkh(self.wallet.pub_key)
+            tx.vout.append(
+                TransactionOutput(value=change_amount, script_pubkey=change_script)
+            )
+
+        return tx
+
     def sign_transaction_multi(
         self,
         tx: Transaction,
