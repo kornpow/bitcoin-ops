@@ -11,8 +11,9 @@ A Python tool for creating and signing Bitcoin transactions with OP_RETURN outpu
 - ⚙️ **Configurable Fee Rates**: Set custom fee rates in sat/vB
 - 🔒 **Segwit Support**: Uses P2WPKH (native segwit) addresses for lower fees
 - 💸 **Dust Limit Handling**: Automatically handles change outputs below dust limit
-- 🧪 **Testnet & Mainnet Support**: Safe testing on testnet before using mainnet
-- 📡 **Multiple Broadcast Methods**: mempool.space API, local Bitcoin Core RPC, or manual
+- 🧪 **Testnet & Mainnet Support**: Safe testing on testnet (3 & 4) before using mainnet
+- 📡 **Multiple Broadcast Methods**: mempool.space API, Electrum server, local Bitcoin Core RPC, or manual
+- 🛡️ **Post-Quantum Vaults (PQSB)**: Lock and spend coins with hash-based quantum-resistant signatures ([PQSB.md](PQSB.md))
 - 🔧 **Large OP_RETURN Support**: Bypass 80-byte limit with local node configuration
 - 🛑 **Mainnet Broadcast Guard**: Requires explicit confirmation before any mainnet broadcast
 
@@ -479,6 +480,8 @@ bitcoin-ops/
 5. **Backup**: Keep a secure backup of your `wallet.key` file if it contains funds you care about.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and additional operational guidance.
+
+For post-quantum vaults (PQSB), see [PQSB.md](PQSB.md).
 
 ## Troubleshooting
 
