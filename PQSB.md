@@ -151,6 +151,45 @@ Environment: `PQSB_DIR` — where the PQSB clone lives.
 - Every spend consumes the vault: one lock = one payment. Each new payment
   needs a fresh vault (bitcoin-ops enforces this via the `spent_by` field).
 
+### The signing-time lattice (measured here)
+
+Signature (DER) lengths are quantized to whole bytes, and each byte of
+"shortness" budget across the positions moves the work by **8 bits** — so the
+achievable rungs are far apart. Measured on a MacBook M3 with `search_metal`
+at **~115M tries/s** (Espresso's M3 benchmark: 51.2M/s):
+
+| layout (limits, n/h/k) | tries | measured time |
+|---|---|---|
+| `(56, 8×59)`, 79/9/4 | 2^31.8 | **19–91 s** (3 real vaults: 19 s, 29 s, 91 s) |
+| `(55, 7×59)`, 88/8/6 — level 87 | 2^37.8 | ~34.5 min |
+| `(55, 8×59)`, 79/9/4 — level 88 | 2^39.8 | ~2.2 h |
+| `(55, 58, 6×59)`, 88/8/6 — level 95 | 2^45.8 | ~2.5 days |
+
+**There is no layout between ~30 s and ~34.5 min** — custom limit tuples
+always land on the same rungs, because the work moves in whole 8-bit steps.
+Pick a rung, not a number in between.
+
+---
+
+## Live results (this repo, testnet4)
+
+Three real level-80 vaults, all solved on one MacBook's GPU with `search_metal`:
+
+| vault | funding tx | spend tx | grind |
+|---|---|---|---|
+| #1 | `59cab11148a1…c466b4ab` | `4267e25e8d82…f64ea774c6` | 3.33 B tries / 29 s |
+| #2 | `b31341919c8d…2c981e8` | `6d185c17dea2…58cffa` | 2.54 B tries / 19 s |
+| #3 | `efa51dd3e274…2bf2d403` | `0a495aa069ce…1d00ee2` | 10.88 B tries / 91 s |
+
+Plus one **test-limit** demo vault (pure-Python solver, 85 tries — no security,
+mechanics only): funding `c6a06c1cf8b9…b53915a`, spend
+`c341c87b2c99…a234ed1`, spent while the funding was still unconfirmed.
+
+One **level-87 vault remains locked** with its funding at
+`6735768ce0de…1f372c` (5,000 sats) — waiting on a deliberate ~35-minute GPU
+grind. Reminder of the trust model: the vault JSON file *is* the wallet —
+lose it and the coins are unrecoverable.
+
 ---
 
 ## How bitcoin-ops detects PQSB transactions
@@ -201,3 +240,20 @@ vault file and create a fresh one with `--pqsb-lock`.
 **"fee of N sats leaves too little to pay out"** — the lock amount must cover
 the fee (~2,122 sats at 2 sat/vB for a 1,061 vB spend) plus the 330-sat dust
 payout. Lock at least ~2,500 sats.
+
+**"more than 201 operations"** (from qsb2, when creating a vault) — the
+limits/positions/pins combination pushes the script past Bitcoin's 201-op
+limit. Stick to Espresso's level table or the layouts in the lattice above.
+
+## A vault left locked
+
+A funded, unspent vault is deliberately "locked away": the coins sit in the
+P2WSH output, spendable only by solving the puzzle with the secrets in the
+vault file. Practical notes:
+
+- The file is the wallet. Back it up like a key (it holds plaintext secrets).
+- The spend grind time depends only on the level, not on how long the coins
+  sat locked. A vault from months ago costs the same ~34.5 min (level 87) to
+  open today.
+- Coins at rest (unspent) keep ~150-bit protection regardless of level — the
+  level only guards the ~10-minute spend window.
