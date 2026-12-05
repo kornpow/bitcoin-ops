@@ -70,7 +70,7 @@ def p2wsh_script_pubkey(lock_script: bytes) -> bytes:
     return b"\x00\x20" + hashlib.sha256(lock_script).digest()
 
 
-def create_lock(p2wsh_pins, level: int, test_limits: bool, network: str):
+def create_lock(p2wsh_pins, qsb_tx, level: int, test_limits: bool, network: str):
     """Create a fresh PQSB SegWit vault. Returns (lock_json, funding_address)."""
     if test_limits and not is_testnet(network):
         raise BitcoinOpsError(
@@ -86,7 +86,7 @@ def create_lock(p2wsh_pins, level: int, test_limits: bool, network: str):
     if qsb2_network is None:
         raise BitcoinOpsError(f"Unknown network for PQSB: {network!r}")
     lock_json = p2wsh_pins.to_json(lock, qsb2_network)
-    address = p2wsh_pins.p2wsh_address(qsb2_network, lock.script)
+    address = qsb_tx.p2wsh_address(qsb2_network, lock.script)
     return lock_json, address
 
 

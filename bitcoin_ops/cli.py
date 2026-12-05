@@ -246,7 +246,7 @@ def handle_pqsb(args, wallet_mgr, utxo_mgr, http, fee_rate) -> None:
     if args.pqsb_lock:
         try:
             lock_json, address = create_lock(
-                p2wsh_pins, args.pqsb_level, args.pqsb_test_limits, args.network
+                p2wsh_pins, qsb_tx, args.pqsb_level, args.pqsb_test_limits, args.network
             )
         except BitcoinOpsError as exc:
             print(f"✗ {exc}")
@@ -361,21 +361,26 @@ def handle_pqsb(args, wallet_mgr, utxo_mgr, http, fee_rate) -> None:
         print("✗ Lock file is for mainnet but --network is a test network")
         return
     lock_script = bytes.fromhex(lock_json["script"])
-    lock_address = p2wsh_pins.p2wsh_address(network, lock_script)
+    lock_address = qsb_tx.p2wsh_address(network, lock_script)
     print(f"\n🔓 Spending PQSB vault {lock_file}")
     print(f"  Lock address: {lock_address}")
 
     # Discover the funding UTXO
     print("\n⌛ Looking for the vault's funding UTXO...")
     funding_utxos = utxo_mgr.fetch_utxos(lock_address)
-    confirmed = [u for u in funding_utxos if u.get("status", {}).get("confirmed")]
-    if not confirmed:
-        print(
-            "✗ No confirmed funding UTXO found for the vault "
-            "(wait for the funding transaction to confirm)"
+    if args.spend_unconfirmed:
+        candidates = funding_utxos
+    else:
+        candidates = [u for u in funding_utxos if u.get("status", {}).get("confirmed")]
+    if not candidates:
+        hint = (
+            "pass --spend-unconfirmed to spend before confirmation"
+            if funding_utxos
+            else "funding transaction not seen yet"
         )
+        print(f"✗ No confirmed funding UTXO found for the vault ({hint})")
         return
-    funding = max(confirmed, key=lambda u: u["value"])
+    funding = max(candidates, key=lambda u: u["value"])
     outpoint = f"{funding['txid']}:{funding['vout']}"
     amount = funding["value"]
     print(f"  Found: {outpoint} ({amount} sats)")
