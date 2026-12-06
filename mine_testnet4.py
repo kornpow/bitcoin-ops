@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import struct
+import subprocess
 import time
 import urllib.request
 
@@ -162,33 +163,62 @@ def grind_parallel(
                 p.kill()
 
 
+def submit_block(api: str, block: bytes, rpc: list | None = None):
+    """Submit a block via rbitcoin RPC (submitblock) or Esplora POST /block."""
+    if rpc:
+        out = subprocess.run(
+            [*rpc, "submitblock", block.hex()],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        text = (out.stdout + out.stderr).strip()
+        if out.returncode == 0 and "error" not in text:
+            return 200, text
+        return 500, text[:200]
+    return api_post(api, "/block", block)
+
+
 def mine_one_block(
-    api: str, address_script: bytes, verbose: bool = True
+    api: str, address_script: bytes, verbose: bool = True, rpc: list | None = None
 ) -> dict | None:
     """Mine + submit a min-difficulty block when the relief rule allows it."""
     height, tip_hash, tip_time = tip(api)
     subsidy = block_subsidy(height + 1)
-    # Relief rule: our block time must exceed tip_time + 2*spacing, while
-    # staying <= MTP + 2h (time-too-new). Both matter when tips carry
-    # future-skewed timestamps.
+    tip_block = api_get(api, f"/block/{tip_hash}")
+    bits = tip_block.get("bits", POW_LIMIT_BITS)
+
     recent = api_get(api, "/blocks")[:10]
     mtp = sorted(b["timestamp"] for b in recent)[len(recent) // 2]
-    earliest = tip_time + RELIEF_AGE + 1
-    if earliest > mtp + 7200:
+
+    if bits != POW_LIMIT_BITS:
+        # Elevated difficulty: min-difficulty blocks need the relief rule
+        # (block time > tip + 2*spacing, and <= MTP + 2h for time-too-new).
+        earliest = tip_time + RELIEF_AGE + 1
+        if earliest > mtp + 7200:
+            if verbose:
+                print(
+                    f"tip {height}: relief needs block time {earliest:,} > "
+                    f"time-too-new limit {mtp + 7200:,} — waiting"
+                )
+            return None
+        block_time_earliest = earliest
         if verbose:
             print(
-                f"tip {height}: relief needs block time {earliest:,} > "
-                f"time-too-new limit {mtp + 7200:,} — waiting"
+                f"⚡ relief window open (difficulty {bits:#x}) — mining block {height + 1}"
             )
-        return None
-
-    print(f"⚡ relief window open — mining block {height + 1}")
+    else:
+        # Difficulty already at the floor: the active target IS minimum —
+        # mine continuously, no relief rule needed.
+        block_time_earliest = mtp + 1
+        if verbose:
+            print(f"⚡ difficulty 1 — mining block {height + 1} continuously")
     attempt = 0
     while True:
         extra = struct.pack("<Q", int(time.time())) + attempt.to_bytes(2, "little")
         cb = coinbase_tx(height + 1, address_script, subsidy, extra)
         merkle = merkle_single(cb)
-        block_time = max(int(time.time()), earliest)
+        block_time = max(int(time.time()), block_time_earliest)
         header_head = (
             struct.pack("<I", 0x20000000)
             + bytes.fromhex(tip_hash)[::-1]
@@ -214,7 +244,7 @@ def mine_one_block(
                 f"  block {height + 1} candidate {block_hash[:20]}… "
                 f"(nonce {nonce:,} in {elapsed:.2f} s parallel grind) — submitting"
             )
-        status, body = api_post(api, "/block", block)
+        status, body = submit_block(api, block, rpc)
         if status == 200:
             return {"height": height + 1, "hash": block_hash, "hashes": attempt + nonce}
         if verbose:
@@ -237,6 +267,12 @@ def main():
         "--once", action="store_true", help="mine at most one block, then exit"
     )
     parser.add_argument(
+        "--submit-rpc",
+        metavar="DATADIR",
+        help="Submit mined blocks via rbitcoin-cli --datadir DATADIR submitblock "
+        "(local node - no third-party explorer needed)",
+    )
+    parser.add_argument(
         "--poll", type=int, default=30, help="tip poll interval in seconds (default 30)"
     )
     args = parser.parse_args()
@@ -247,11 +283,23 @@ def main():
     if addr_script.data[:1] not in (b"\x00",):
         print("warning: non-v0 script — fine, just noting it")
 
+    import os
+
+    rpc = None
+    if args.submit_rpc:
+        cli = os.path.expanduser("~/bin/rbitcoin-cli")
+        rpc = [cli, "--datadir", os.path.expanduser(args.submit_rpc)]
+        print(f"submission via rbitcoin RPC ({args.submit_rpc})")
+
+    # Kill orphaned grinders from previous runs (stale headers steal CPU;
+    # their parent Pythons may have died without running the cleanup)
+    subprocess.run(["pkill", "-f", "miner_grind"], capture_output=True)
+
     print(f"⛏️  testnet4 self-faucet: mining min-difficulty blocks to {args.address}")
     mined = 0
     while True:
         try:
-            result = mine_one_block(args.api, addr_script.data)
+            result = mine_one_block(args.api, addr_script.data, rpc=rpc)
         except Exception as exc:  # keep looping through transient API errors
             print(f"  error: {exc}")
             result = None
