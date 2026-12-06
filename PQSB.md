@@ -89,6 +89,35 @@ uv run bitcoin-ops --network test4 --decode <spend-tx-hex>
 #    → labels it "PQSB SegWit lock" and shows the witness structure
 ```
 
+### Deterministic vaults (seed mode)
+
+Pass `--pqsb-seed` and vault secrets derive from a seed file instead of
+one-off randomness — the vault file becomes a *cache* of the derivation:
+
+```bash
+# First use: creates ~/.bitcoin-ops/pqsb-seed (0600) if missing, derives vault #0
+uv run bitcoin-ops --network test4 --pqsb-lock --pqsb-level 80 --pqsb-seed \
+    --amount 5000 -x --pqsb-lock-file vaults/my-seed-vault.json
+
+# Next vault: index auto-advances (next unused for this seed)
+uv run bitcoin-ops --network test4 --pqsb-lock --pqsb-level 80 --pqsb-seed -x
+
+# Deleted the file? Re-derive vault #k from the seed alone:
+uv run bitcoin-ops --network test4 --pqsb-lock --pqsb-level 80 --pqsb-seed \
+    --pqsb-vault-index 0
+```
+
+How it works: the vault's three secret ingredients (the cell permutation, the
+>2^200-value offset in each cell, the ordinary key) derive via HMAC-SHA256
+from `seed + purpose + vault index` — the same trick as BIP32 addresses.
+Cell spacing (>2L apart) is structural, so the paper's security bounds are
+unaffected. Vault files carry `derived`, `vault_index`, and a non-secret
+`seed_fp` fingerprint so the next-index scan can match files to seeds.
+
+Trade-off is the standard HD one: **the seed protects every vault** — back
+it up once (steel plate friendly), and keep it separate from your main
+spending phrase since PQSB secrets get published at spend time.
+
 ### Spent to someone else?
 
 ```bash

@@ -14,6 +14,7 @@ A Python tool for creating and signing Bitcoin transactions with OP_RETURN outpu
 - 🧪 **Testnet & Mainnet Support**: Safe testing on testnet (3 & 4) before using mainnet
 - 📡 **Multiple Broadcast Methods**: mempool.space API, Electrum server, local Bitcoin Core RPC, or manual
 - 🛡️ **Post-Quantum Vaults (PQSB)**: Lock and spend coins with hash-based quantum-resistant signatures ([PQSB.md](PQSB.md))
+- 🌱 **Deterministic PQSB vaults**: derive every vault from one seed file — vault JSONs become re-generable caches
 - 🔧 **Large OP_RETURN Support**: Bypass 80-byte limit with local node configuration
 - 🛑 **Mainnet Broadcast Guard**: Requires explicit confirmation before any mainnet broadcast
 

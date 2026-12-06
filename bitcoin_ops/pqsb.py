@@ -21,7 +21,9 @@ cannot afford to lose") - test-limit locks have essentially no forgery
 resistance and must only hold dust on test networks.
 """
 
+import contextlib
 import hashlib
+import hmac
 import importlib
 import os
 import sys
@@ -35,9 +37,157 @@ from .transactions import OPReturnTransactionBuilder
 
 DEFAULT_PQSB_DIR = "~/PQSB"
 IMPL_SUBDIR = os.path.join("pqai-btc-everything", "implementation-app")
+DEFAULT_SEED_FILE = "~/.bitcoin-ops/pqsb-seed"
 
 # qsb2 network names: 'test' covers testnet3 AND testnet4 (same 'tb' HRP)
 QSB2_NETWORK = {"test": "test", "test4": "test", "main": "main"}
+
+
+# --------------------------------------------------------------------------
+# Deterministic vault derivation
+#
+# The scalars of a PQSB vault are three separable random draws: a secret cell
+# permutation, a secret offset inside each cell (>2^200 values), and the
+# ordinary key. All three derive from one seed via HMAC-SHA256, so a vault
+# file becomes a *cache*: lose it and vault #k regenerates from seed + index,
+# exactly like an address from a BIP32 mnemonic.
+# --------------------------------------------------------------------------
+
+PURPOSE = "bitcoin-ops/pqsb-vaults/v1"
+
+
+def _hmac(seed: bytes, label: str) -> bytes:
+    return hmac.new(seed, label.encode(), hashlib.sha256).digest()
+
+
+def seed_fingerprint(seed: bytes) -> str:
+    """Short non-secret ID of a seed, to match vault files to seeds."""
+    return _hmac(seed, "fingerprint").hex()[:16]
+
+
+def _draw(seed: bytes, label: str, mod: int) -> int:
+    """Uniform int in [0, mod) — HMAC in counter mode, rejection-sampled."""
+    if mod <= 1:
+        return 0
+    nbytes = (mod - 1).bit_length() // 8 + 1
+    mask = (1 << (8 * nbytes)) - 1
+    limit = (mask + 1) // mod * mod
+    counter = 0
+    while True:
+        value = int.from_bytes(_hmac(seed, f"{label}/{counter}"), "big") & mask
+        if value < limit:
+            return value % mod
+        counter += 1
+
+
+def _permutation(seed: bytes, label: str, n: int) -> list:
+    """Deterministic Fisher-Yates over range(n)."""
+    perm = list(range(n))
+    for i in range(n - 1, 0, -1):
+        j = _draw(seed, f"{label}/{i}", i + 1)
+        perm[i], perm[j] = perm[j], perm[i]
+    return perm
+
+
+def load_or_create_seed(path: str | None) -> tuple[bytes, bool]:
+    """Read the seed file, generating one (0600) if missing. Returns (seed, created)."""
+    path = os.path.abspath(os.path.expanduser(path or DEFAULT_SEED_FILE))
+    if os.path.exists(path):
+        with open(path) as f:
+            text = f.read().strip()
+        if not text:
+            raise BitcoinOpsError(f"PQSB seed file {path} is empty")
+        try:
+            seed = bytes.fromhex(text)
+        except ValueError:
+            seed = text.encode()
+        return seed, False
+
+    seed = os.urandom(32)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(seed.hex() + "\n")
+    with contextlib.suppress(OSError):
+        os.chmod(os.path.dirname(path), 0o700)
+    return seed, True
+
+
+def derive_vault(
+    p2wsh_pins, seed: bytes, vault_index: int, level: int, test_limits: bool
+):
+    """Derive the PinLock of vault `vault_index` from `seed` (HMAC tree)."""
+    try:
+        limits, n, k = p2wsh_pins.LEVELS[int(level)]
+    except KeyError:
+        raise BitcoinOpsError(
+            f"Unknown PQSB level {level} (SegWit levels: "
+            f"{', '.join(map(str, sorted(p2wsh_pins.LEVELS)))})"
+        ) from None
+    if test_limits:
+        limits = (59,) * len(limits)
+
+    label = f"{PURPOSE}/{vault_index}"
+    L = p2wsh_pins.pr.bounds(max(limits))[1]
+    N = p2wsh_pins.ecc.N
+    lo, hi = L + 1, (N - 1) // 2 - L
+    width = (hi - lo + 1) // n
+    spread = width - 2 * L - 1
+    if spread < 1 << 200:
+        raise BitcoinOpsError("the cells are too narrow for this level and entry count")
+
+    perm = _permutation(seed, f"{label}/perm", n)
+    scalars = [
+        lo + c * width + _draw(seed, f"{label}/s/{i}", spread)
+        for i, c in enumerate(perm)
+    ]
+    key = 1 + _draw(seed, f"{label}/key", N - 1)
+    return p2wsh_pins.PinLock(scalars, key, limits, k)
+
+
+def create_deterministic_lock(
+    p2wsh_pins, qsb_tx, seed, vault_index, level, test_limits, network
+):
+    """Derive vault `vault_index` and serialize it. Returns (lock_json, address)."""
+    if test_limits and not is_testnet(network):
+        raise BitcoinOpsError(
+            "--pqsb-test-limits gives almost no security: not allowed on mainnet"
+        )
+    lock = derive_vault(p2wsh_pins, seed, vault_index, level, test_limits)
+    qsb2_network = QSB2_NETWORK.get(network)
+    if qsb2_network is None:
+        raise BitcoinOpsError(f"Unknown network for PQSB: {network!r}")
+    lock_json = p2wsh_pins.to_json(lock, qsb2_network)
+    lock_json.update(
+        {
+            "derived": True,
+            "purpose": PURPOSE,
+            "vault_index": vault_index,
+            "level": level,
+            "test_limits": test_limits,
+            "seed_fp": seed_fingerprint(seed),
+        }
+    )
+    address = qsb_tx.p2wsh_address(qsb2_network, lock.script)
+    return lock_json, address
+
+
+def next_vault_index(seed, lock_dir: str) -> int:
+    """Highest existing vault index for this seed (by fingerprint) + 1."""
+    fp = seed_fingerprint(seed)
+    import glob
+    import json
+
+    highest = -1
+    for path in glob.glob(os.path.join(lock_dir, "pqsb-vault-seed-*.json")):
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if data.get("seed_fp") == fp and isinstance(data.get("vault_index"), int):
+            highest = max(highest, data["vault_index"])
+    return highest + 1
 
 
 def resolve_pqsb_dir(pqsb_dir: str | None = None) -> str:

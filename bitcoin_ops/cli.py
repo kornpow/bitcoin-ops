@@ -244,22 +244,111 @@ def handle_pqsb(args, wallet_mgr, utxo_mgr, http, fee_rate) -> None:
 
     # ---------------- lock mode ----------------
     if args.pqsb_lock:
-        try:
-            lock_json, address = create_lock(
-                p2wsh_pins, qsb_tx, args.pqsb_level, args.pqsb_test_limits, args.network
+        if args.pqsb_seed is not None:  # bare flag → "" → default seed path
+            from .pqsb import (
+                create_deterministic_lock,
+                load_or_create_seed,
+                next_vault_index,
+                seed_fingerprint,
             )
-        except BitcoinOpsError as exc:
-            print(f"✗ {exc}")
-            return
 
-        lock_path = args.pqsb_lock_file or f"pqsb-vault-{args.pqsb_level}.json"
-        lock_path = os.path.abspath(os.path.expanduser(lock_path))
-        if os.path.exists(lock_path):
-            print(f"✗ {lock_path} exists: one file a lock, and a lock is funded once")
-            return
+            try:
+                seed, created = load_or_create_seed(args.pqsb_seed)
+            except BitcoinOpsError as exc:
+                print(f"✗ {exc}")
+                return
+            if created:
+                from .pqsb import DEFAULT_SEED_FILE as _seed_default
+
+                seed_display = os.path.abspath(
+                    os.path.expanduser(args.pqsb_seed or _seed_default)
+                )
+                print(f"✓ New PQSB seed generated: {seed_display}")
+                print(
+                    "⚠️  BACK IT UP — every vault derived from it is recoverable only from it!"
+                )
+
+            default_dir = os.path.join(os.getcwd(), "vaults")
+            lock_path = args.pqsb_lock_file or os.path.join(
+                default_dir,
+                f"pqsb-vault-seed-{args.pqsb_vault_index if args.pqsb_vault_index is not None else 0}.json",
+            )
+            lock_path = os.path.abspath(os.path.expanduser(lock_path))
+            lock_dir = os.path.dirname(lock_path)
+
+            try:
+                vault_index = (
+                    args.pqsb_vault_index
+                    if args.pqsb_vault_index is not None
+                    else next_vault_index(seed, lock_dir)
+                )
+                lock_json, address = create_deterministic_lock(
+                    p2wsh_pins,
+                    qsb_tx,
+                    seed,
+                    vault_index,
+                    args.pqsb_level,
+                    args.pqsb_test_limits,
+                    args.network,
+                )
+            except BitcoinOpsError as exc:
+                print(f"✗ {exc}")
+                return
+            lock_path = (
+                os.path.join(lock_dir, f"pqsb-vault-seed-{vault_index}.json")
+                if not args.pqsb_lock_file
+                else lock_path
+            )
+
+            # Recovery-aware write: an existing file for THIS vault (same script)
+            # is the same vault — refresh it (e.g. spent_by) instead of refusing
+            lock_script = bytes.fromhex(lock_json["script"])
+            if os.path.exists(lock_path):
+                import json as _json
+
+                try:
+                    with open(lock_path) as f:
+                        existing = _json.load(f)
+                except (OSError, ValueError):
+                    existing = None
+                if existing and existing.get("script") != lock_json["script"]:
+                    print(
+                        f"✗ {lock_path} exists and is a DIFFERENT vault "
+                        "(one file a lock, and a lock is funded once)"
+                    )
+                    return
+                if existing and existing.get("spent_by"):
+                    print(
+                        f"✓ Vault {vault_index} re-derived from seed "
+                        f"(already spent: {existing['spent_by']})"
+                    )
+            else:
+                print(
+                    f"✓ Vault {vault_index} derived from seed "
+                    f"(fingerprint {seed_fingerprint(seed)})"
+                )
+        else:
+            try:
+                lock_json, address = create_lock(
+                    p2wsh_pins,
+                    qsb_tx,
+                    args.pqsb_level,
+                    args.pqsb_test_limits,
+                    args.network,
+                )
+            except BitcoinOpsError as exc:
+                print(f"✗ {exc}")
+                return
+            lock_path = args.pqsb_lock_file or f"pqsb-vault-{args.pqsb_level}.json"
+            lock_path = os.path.abspath(os.path.expanduser(lock_path))
+            lock_script = bytes.fromhex(lock_json["script"])
+            if os.path.exists(lock_path):
+                print(
+                    f"✗ {lock_path} exists: one file a lock, and a lock is funded once"
+                )
+                return
+
         write_pqsb_lock_file(lock_path, lock_json)
-
-        lock_script = bytes.fromhex(lock_json["script"])
         print(f"\n🔒 PQSB vault created: {lock_path} (contains secrets - keep it safe)")
         print(
             f"  Level: {args.pqsb_level} bits"
@@ -721,6 +810,21 @@ Environment Variables:
         "--pqsb-lock-file",
         metavar="PATH",
         help="Where to write the PQSB vault file (default: pqsb-vault-<level>.json)",
+    )
+    parser.add_argument(
+        "--pqsb-seed",
+        type=str,
+        nargs="?",
+        const="",  # present with no value → default path
+        metavar="PATH",
+        help="Enable deterministic vaults: derive the vault's secrets from this seed "
+        "file (created with 0600 perms if missing; default ~/.bitcoin-ops/pqsb-seed). "
+        "The vault file then regenerates from seed + index if lost",
+    )
+    parser.add_argument(
+        "--pqsb-vault-index",
+        type=int,
+        help="Vault index for deterministic derivation (default: next unused for this seed)",
     )
 
     return parser
