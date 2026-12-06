@@ -15,3 +15,5 @@ wallet.key
 
 # PQSB vault files - contain plaintext secrets, DO NOT COMMIT!
 vaults/
+# miner binary (built from miner_grind.c)
+miner_grind
