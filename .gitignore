@@ -12,3 +12,6 @@ wheels/
 # Wallet files - DO NOT COMMIT!
 wallet.key
 *.key
+
+# PQSB vault files - contain plaintext secrets, DO NOT COMMIT!
+vaults/

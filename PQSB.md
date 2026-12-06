@@ -129,6 +129,18 @@ uv run bitcoin-ops --network test4 \
 
 Environment: `PQSB_DIR` — where the PQSB clone lives.
 
+### Storing vault files
+
+The vault file is the wallet — plaintext secrets, one file per payment. Keep
+them somewhere durable and back them up like keys; `vaults/` in this repo is
+gitignored for that purpose:
+
+```bash
+uv run bitcoin-ops --network test4 --pqsb-lock … --pqsb-lock-file vaults/my-vault.json
+```
+
+Losing the file loses the coins — there is no seed-phrase recovery.
+
 ---
 
 ## Security levels (SegWit PQSB, from Espresso's tables)
