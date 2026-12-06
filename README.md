@@ -553,3 +553,54 @@ This project is open source. See LICENSE file for details.
 ## Disclaimer
 
 This software is provided "as is" without warranty of any kind. Use at your own risk. The authors are not responsible for any loss of funds. Always test with small amounts first, especially on mainnet.
+
+## Continuous testnet4 mining with rbitcoin
+
+Run a synced `rbitcoin-node` with RPC and a local Esplora endpoint:
+
+```bash
+~/bin/rbitcoin-node --network testnet4 --rpc \
+  --electrum-listen 127.0.0.1:50001 --esplora-listen 127.0.0.1:3002 \
+  --inhibit-suspend
+```
+
+Build the CPU grinder, and optionally the Apple Metal GPU grinder on macOS:
+
+```bash
+cc -O3 -o miner_grind miner_grind.c
+clang++ -O3 -fobjc-arc -framework Foundation -framework Metal \
+  miner_metal.mm -o miner_metal
+```
+
+Start the continuous miner using your **testnet4** receiving address:
+
+```bash
+uv run python -u gpu_testnet4.py YOUR_TESTNET4_ADDRESS \
+  --datadir ./datadir --poll 10
+```
+
+The GPU runner uses only local RPC, verifies proof of work with Python, and
+checks the accepted block against the active chain. Accepted block records and
+raw blocks are saved under `logs/`. The `.metal` source must remain beside its
+executable because the host compiles the kernel at startup.
+
+This mines coinbase-only minimum-difficulty blocks using the 20-minute
+exception. It waits when the required timestamp is too far in the future,
+refreshes stale work, and skips difficulty adjustment blocks. A preceding
+minimum-difficulty block does not by itself permit another one at minimum
+difficulty. Finding a difficulty-1 block takes about 4.3 billion hashes on
+average; results and timing are probabilistic. Coinbase rewards become spendable
+after 100 confirmations, and can disappear if the block is reorganized out.
+
+For lower-latency propagation, run the prepared-block relay in another terminal
+alongside the GPU miner (it currently uses this repository's `datadir/`):
+
+```bash
+uv run python -u relay_testnet4.py
+```
+
+It connects to the node's current testnet4 peers shortly before a prepared
+block's timestamp becomes valid, and relays the block using Bitcoin P2P framing.
+Local acceptance can still be an equal-work side branch: verify mined hashes
+against the public chain before counting them as wins. The records in
+`logs/mined-blocks.jsonl` capture local acceptance at submission time.

@@ -17,3 +17,8 @@ wallet.key
 vaults/
 # miner binary (built from miner_grind.c)
 miner_grind
+
+# Local chain data and compiled GPU miner
+datadir/
+miner_metal
+logs/
