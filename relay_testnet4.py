@@ -159,6 +159,9 @@ def relay_peer(address, height, block, parent_block, deadline):
                 known = {sha256d(block[:80]): block}
                 if parent_block:
                     known[sha256d(parent_block[:80])] = parent_block
+                for ancestor_file in (ROOT / "logs/public-chain").glob("*.hex"):
+                    ancestor = bytes.fromhex(ancestor_file.read_text())
+                    known[sha256d(ancestor[:80])] = ancestor
                 if payload and payload[0] < 253:
                     for offset in range(1, min(len(payload), 1 + 36 * payload[0]), 36):
                         vector = payload[offset : offset + 36]
@@ -214,6 +217,12 @@ def main():
                 time.sleep(min(5, deadline - time.time() - 20))
                 continue
             parent_file = ROOT / "logs" / f"{parent}.hex"
+            if not parent_file.exists():
+                public_parent = list(
+                    (ROOT / "logs/public-chain").glob(f"*-{parent}.hex")
+                )
+                if public_parent:
+                    parent_file = public_parent[0]
             parent_block = (
                 bytes.fromhex(parent_file.read_text()) if parent_file.exists() else None
             )

@@ -184,8 +184,7 @@ def mine_one_block(
     """Mine and submit one block. Returns result dict, or None to retry later."""
     height, tip_hash, tip_time = tip(api)
     subsidy = block_subsidy(height + 1)
-    tip_block = api_get(api, f"/block/{tip_hash}")
-    int(tip_block.get("bits", POW_LIMIT_BITS))
+    api_get(api, f"/block/{tip_hash}")
 
     recent = api_get(api, "/blocks")
     if len(recent) < 11:
@@ -193,16 +192,16 @@ def mine_one_block(
         recent = recent + (older if isinstance(older, list) else [older])
     mtp = sorted(b["timestamp"] for b in recent[:11])[len(recent[:11]) // 2]
 
-    # ALWAYS date the block at tip_time + 2*spacing: that satisfies the
-    # min-difficulty relief exception by construction, regardless of the
-    # tip's clock skew — as long as it stays within MTP + 2h (time-too-new).
-    block_time = tip_time + RELIEF_AGE + 1
-    if block_time > mtp + 7200:
+    # Date the block at the TOP of the valid window: mtp + 7200 satisfies
+    # time-too-new exactly, and clears the relief rule (block time must
+    # exceed tip_time + 1200) with the widest possible margin.
+    block_time = mtp + 7200
+    if block_time <= tip_time + RELIEF_AGE:
         if verbose:
-            print(f"tip {height}: relief timestamp beyond time-too-new limit — waiting")
+            print(f"tip {height}: relief interval empty (tip too far ahead) — waiting")
         return None
     if verbose:
-        print(f"⛏️  sniping block {height + 1} (dated tip+1201s, min difficulty)")
+        print(f"⛏️  sniping block {height + 1} (dated mtp+7200, min difficulty)")
 
     attempt = 0
     while True:
