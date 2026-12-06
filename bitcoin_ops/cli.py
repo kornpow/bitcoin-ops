@@ -225,6 +225,105 @@ def write_pqsb_lock_file(path: str, lock_json: dict) -> None:
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
 
 
+def handle_pqsb_scan(args, utxo_mgr, http) -> None:
+    """--pqsb-scan: derive the seed's vaults and check each on-chain."""
+    import json as _json
+
+    from .pqsb import (
+        load_or_create_seed,
+        load_qsb2,
+        scan_seed_vaults,
+        seed_fingerprint,
+    )
+
+    try:
+        p2wsh_pins, qsb_tx, _model = load_qsb2(args.pqsb_dir)
+        seed, created = load_or_create_seed(args.pqsb_seed)
+    except BitcoinOpsError as exc:
+        print(f"✗ {exc}")
+        return
+    if created:
+        print("✓ (a fresh seed was just generated — its vaults are all empty)")
+
+    print("\n🔎 Scanning seed-derived PQSB vaults")
+    print(f"  Seed fingerprint: {seed_fingerprint(seed)}")
+    print(
+        f"  Level: {args.pqsb_level}"
+        + (" (test limits)" if args.pqsb_test_limits else "")
+        + f" · indices 0…{args.pqsb_scan_limit - 1}"
+    )
+
+    def fetch_address(address: str) -> dict:
+        return utxo_mgr.fetch_address_stats(address)
+
+    try:
+        results = scan_seed_vaults(
+            p2wsh_pins,
+            qsb_tx,
+            seed,
+            args.network,
+            args.pqsb_level,
+            args.pqsb_test_limits,
+            args.pqsb_scan_limit,
+            fetch_address,
+        )
+    except BitcoinOpsError as exc:
+        print(f"✗ {exc}")
+        return
+
+    funded = spent = empty = 0
+    total_unspent = 0
+    print("\n  idx  address (short)                    txs  unspent      state")
+    print("  " + "-" * 74)
+    for res in results:
+        index, address, stats = res["index"], res["address"], res["stats"]
+        short = f"{address[:14]}…{address[-8:]}"
+        if not stats:
+            print(f"  {index:>3}  {short:<34}  ?    ?            lookup failed")
+            continue
+        chain, mem = stats["chain_stats"], stats["mempool_stats"]
+        txs = chain["tx_count"] + mem["tx_count"]
+        unspent = (
+            chain["funded_txo_sum"]
+            - chain["spent_txo_sum"]
+            + mem["funded_txo_sum"]
+            - mem["spent_txo_sum"]
+        )
+        total_unspent += unspent
+        if txs == 0:
+            state = "· empty"
+            empty += 1
+            print(f"  {index:>3}  {short:<34}  {txs:>3}  {unspent:>8}     {state}")
+        else:
+            vault_file = os.path.join(
+                os.getcwd(), "vaults", f"pqsb-vault-seed-{index}.json"
+            )
+            spent_by = None
+            if os.path.exists(vault_file):
+                try:
+                    with open(vault_file) as f:
+                        spent_by = _json.load(f).get("spent_by")
+                except (OSError, ValueError):
+                    pass
+            if unspent > 0:
+                funded += 1
+                state = "🔒 FUNDED — spendable"
+                print(f"  {index:>3}  {short:<34}  {txs:>3}  {unspent:>8}     {state}")
+            else:
+                spent += 1
+                note = f" (vault file: spent {spent_by[:12]}…)" if spent_by else ""
+                state = f"✓ spent{note}"
+                print(f"  {index:>3}  {short:<34}  {txs:>3}  {unspent:>8}     {state}")
+
+    print("  " + "-" * 74)
+    print(
+        f"  {funded} funded · {spent} spent · {empty} empty · "
+        f"total unspent: {total_unspent} sats"
+    )
+    if funded == 0 and spent == 0:
+        print("  (no vault activity found in this range)")
+
+
 def handle_pqsb(args, wallet_mgr, utxo_mgr, http, fee_rate) -> None:
     """Handle --pqsb-lock and --pqsb-spend modes."""
     from .pqsb import (
@@ -826,6 +925,18 @@ Environment Variables:
         type=int,
         help="Vault index for deterministic derivation (default: next unused for this seed)",
     )
+    parser.add_argument(
+        "--pqsb-scan",
+        action="store_true",
+        help="Scan the seed's vault addresses on-chain (with --pqsb-scan-limit N, default 20) "
+        "and report which are funded, spent, or empty",
+    )
+    parser.add_argument(
+        "--pqsb-scan-limit",
+        type=int,
+        default=20,
+        help=argparse.SUPPRESS,
+    )
 
     return parser
 
@@ -921,6 +1032,10 @@ def main(argv: list[str] | None = None):
     # PQSB modes (post-quantum vault lock/spend)
     if args.pqsb_lock or args.pqsb_spend:
         handle_pqsb(args, wallet_mgr, utxo_mgr, http, fee_rate)
+        return
+
+    if args.pqsb_scan:
+        handle_pqsb_scan(args, utxo_mgr, http)
         return
 
     # Check if history mode

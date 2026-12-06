@@ -409,6 +409,54 @@ class TestProviderBroadcastUrl:
         assert provider.broadcast_url == "https://example.test/api/tx"
 
 
+class TestApiFailure:
+    def test_loud_failure_suggests_override(self, capsys):
+        import requests as _requests
+
+        class DeadHTTP:
+            def get(self, url, timeout):
+                raise _requests.ConnectionError("host unreachable")
+
+        provider = BlockchainProvider("test4", http=DeadHTTP())
+        assert provider.fetch_utxos("tb1qx") == []
+        out = capsys.readouterr().out
+        assert "unreachable" in out
+        assert "--api-url" in out
+        assert (
+            "https://blockstream.info/testnet4/api" in out
+        )  # concrete alternative offered
+
+    def test_no_alternative_suggested_for_custom_base(self, capsys):
+        import requests as _requests
+
+        class DeadHTTP:
+            def get(self, url, timeout):
+                raise _requests.ConnectionError("host unreachable")
+
+        provider = BlockchainProvider(
+            "test4", http=DeadHTTP(), api_base="https://my.node/api"
+        )
+        assert provider.fetch_utxos("tb1qx") == []
+        assert "blockstream.info" not in capsys.readouterr().out
+
+    def test_fetch_address_stats_raises_on_failure(self):
+        import requests as _requests
+
+        class DeadHTTP:
+            def get(self, url, timeout):
+                raise _requests.ConnectionError("host unreachable")
+
+        provider = BlockchainProvider("test4", http=DeadHTTP())
+        with pytest.raises(_requests.ConnectionError):
+            provider.fetch_address_stats("tb1qx")
+
+    def test_broadcast_url_follows_configured_base_only(self):
+        provider = BlockchainProvider("test4", api_base="https://my.node/api")
+        assert provider.broadcast_url == "https://my.node/api/tx"
+        default = BlockchainProvider("test4")
+        assert default.broadcast_url == "https://mempool.space/testnet4/api/tx"
+
+
 class TestNetworks:
     def test_testnet4_registered_in_embit(self):
         from embit.networks import NETWORKS

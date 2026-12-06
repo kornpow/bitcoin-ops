@@ -13,6 +13,13 @@ API_BASES = {
     "main": "https://mempool.space/api",
 }
 
+# Well-known alternative Esplora hosts — surfaced in failure hints, never used automatically
+ALTERNATIVE_APIS = {
+    "test": "https://blockstream.info/testnet/api",
+    "test4": "https://blockstream.info/testnet4/api",
+    "main": "https://blockstream.info/api",
+}
+
 
 class BlockchainProvider:
     """Access blockchain data through Bitcoin Core or a mempool-compatible API."""
@@ -35,10 +42,31 @@ class BlockchainProvider:
         default_api_base = API_BASES.get(network_name, API_BASES["test"])
         self.api_base = (api_base or default_api_base).rstrip("/")
 
+    def api_unreachable_hint(self) -> str:
+        """Loud, actionable hint for when the configured API is unreachable."""
+        hint = f"  The API at {self.api_base} is unreachable."
+        hint += (
+            "\n  Point somewhere else with: --api-url <url>  (or BITCOIN_OPS_API_URL)"
+        )
+        # Only suggest a public alternative when the user is on the DEFAULT
+        # provider for this network; a custom --api-url is a deliberate choice.
+        on_default = self.api_base == API_BASES.get(self.network_name, "").rstrip("/")
+        alternative = ALTERNATIVE_APIS.get(self.network_name, "").rstrip("/")
+        if on_default and alternative and alternative != self.api_base:
+            hint += f"\n  e.g. --api-url {alternative}"
+        return hint
+
     @property
     def broadcast_url(self) -> str:
         """URL for broadcasting raw transaction hex via the API provider."""
         return f"{self.api_base}/tx"
+
+    def fetch_address_stats(self, address: str) -> dict:
+        """Address chain/mempool stats (tx counts, funded/spent sums). Raises on failure."""
+        url = f"{self.api_base}/address/{address}"
+        response = self.http.get(url, timeout=10)
+        response.raise_for_status()
+        return response.json()
 
     def fee_estimates(self) -> dict | None:
         """Fetch recommended fee rates (sat/vB) from a mempool-compatible API.
@@ -208,15 +236,16 @@ class BlockchainProvider:
             return []
 
     def _fetch_utxos_api(self, address: str) -> list[dict]:
-        """Fetch all UTXOs for an address from mempool.space API"""
+        """Fetch all UTXOs for an address from the configured API (loud failure)"""
         try:
-            print("  Using mempool.space API...")
-            url = f"{self.api_base}/address/{address}/utxo"
-            response = self.http.get(url, timeout=10)
+            response = self.http.get(
+                f"{self.api_base}/address/{address}/utxo", timeout=10
+            )
             response.raise_for_status()
             return response.json()
         except RequestException as e:
             print(f"✗ Error fetching UTXOs: {e}")
+            print(self.api_unreachable_hint())
             return []
 
     def fetch_transaction(self, txid: str) -> Transaction | None:
@@ -252,15 +281,15 @@ class BlockchainProvider:
             return None
 
     def _fetch_transaction_api(self, txid: str) -> Transaction | None:
-        """Fetch transaction by txid from mempool.space API"""
+        """Fetch transaction by txid from the configured API (loud failure)"""
         try:
             url = f"{self.api_base}/tx/{txid}/hex"
             response = self.http.get(url, timeout=10)
             response.raise_for_status()
-            # Parse hex transaction string into Transaction object
             return Transaction.parse(bytes.fromhex(response.text.strip()))
         except RequestException as e:
             print(f"✗ Error fetching transaction: {e}")
+            print(self.api_unreachable_hint())
             return None
         except Exception as e:
             print(f"✗ Error parsing transaction: {e}")

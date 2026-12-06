@@ -148,6 +148,50 @@ class TestNextVaultIndex:
         assert next_vault_index(bytes(32), str(tmp_path)) == 10
 
 
+class TestScanFailFast:
+    def test_scan_fails_fast_on_first_lookup_failure(self, qsb, seed):
+        from bitcoin_ops.pqsb import scan_seed_vaults
+
+        p2wsh_pins, qsb_tx, _ = qsb
+
+        def dead_fetch(address):
+            raise ConnectionError("API down")
+
+        with pytest.raises(BitcoinOpsError, match="Address lookup failed"):
+            scan_seed_vaults(
+                p2wsh_pins, qsb_tx, seed, "test4", 80, False, 20, dead_fetch
+            )
+
+    def test_scan_collects_address_stats(self, qsb, seed):
+        from bitcoin_ops.pqsb import scan_seed_vaults
+
+        p2wsh_pins, qsb_tx, _ = qsb
+        seen = []
+
+        def fake_fetch(address):
+            seen.append(address)
+            return {
+                "chain_stats": {
+                    "tx_count": 1,
+                    "funded_txo_sum": 5000,
+                    "spent_txo_sum": 5000,
+                },
+                "mempool_stats": {
+                    "tx_count": 0,
+                    "funded_txo_sum": 0,
+                    "spent_txo_sum": 0,
+                },
+            }
+
+        results = scan_seed_vaults(
+            p2wsh_pins, qsb_tx, seed, "test4", 80, False, 3, fake_fetch
+        )
+        assert len(results) == 3
+        assert len(seen) == 3
+        assert all(r["stats"]["chain_stats"]["tx_count"] == 1 for r in results)
+        assert len({r["address"] for r in results}) == 3  # distinct addresses
+
+
 class TestDeterministicSpendOffline:
     def test_derived_vault_spend_solves_and_passes_model(self, qsb, seed):
         """Full offline loop: derive vault -> fund-style tx -> python solve -> model check."""

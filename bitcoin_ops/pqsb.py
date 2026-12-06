@@ -172,6 +172,38 @@ def create_deterministic_lock(
     return lock_json, address
 
 
+def scan_seed_vaults(
+    p2wsh_pins,
+    qsb_tx,
+    seed,
+    network: str,
+    level: int,
+    test_limits: bool,
+    limit: int,
+    fetch_address,
+) -> list[dict]:
+    """Derive vault indices 0..limit-1 from `seed` and look each one up on-chain.
+
+    fetch_address(address) -> dict with chain/mempool stats (mempool-style
+    /address payload) or raises. Returns per-index results.
+    """
+    qsb2_network = QSB2_NETWORK.get(network)
+    if qsb2_network is None:
+        raise BitcoinOpsError(f"Unknown network for PQSB: {network!r}")
+    results = []
+    for index in range(limit):
+        lock = derive_vault(p2wsh_pins, seed, index, level, test_limits)
+        address = qsb_tx.p2wsh_address(qsb2_network, lock.script)
+        try:
+            stats = fetch_address(address)
+        except Exception as exc:
+            raise BitcoinOpsError(
+                f"Address lookup failed for vault {index} ({address}): {exc}"
+            ) from exc
+        results.append({"index": index, "address": address, "stats": stats})
+    return results
+
+
 def next_vault_index(seed, lock_dir: str) -> int:
     """Highest existing vault index for this seed (by fingerprint) + 1."""
     fp = seed_fingerprint(seed)
