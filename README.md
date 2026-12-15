@@ -564,7 +564,7 @@ Run a synced `rbitcoin-node` with RPC and a local Esplora endpoint:
   --inhibit-suspend
 ```
 
-Build the CPU grinder, and optionally the Apple Metal GPU grinder on macOS:
+On macOS, build the CPU grinder and the Metal GPU grinder:
 
 ```bash
 cc -O3 -o miner_grind miner_grind.c
@@ -575,7 +575,7 @@ clang++ -O3 -fobjc-arc -framework Foundation -framework Metal \
 Start the continuous miner using your **testnet4** receiving address:
 
 ```bash
-uv run python -u gpu_testnet4.py YOUR_TESTNET4_ADDRESS \
+caffeinate -is uv run python -u gpu_testnet4.py YOUR_TESTNET4_ADDRESS \
   --datadir ./datadir --poll 10
 ```
 
@@ -584,8 +584,17 @@ checks the accepted block against the active chain. Accepted block records and
 raw blocks are saved under `logs/`. The `.metal` source must remain beside its
 executable because the host compiles the kernel at startup.
 
-This mines coinbase-only minimum-difficulty blocks using the 20-minute
-exception. It waits when the required timestamp is too far in the future,
+This includes mempool transactions selected by the local node's SegWit
+`getblocktemplate`, preserving dependency order and claiming the subsidy plus
+transaction fees to your receiving address. The coinbase includes a zero-value
+OP_RETURN message, `bitcoin-ops | rbitcoin | Apple Metal | testnet4`, followed
+by the SegWit witness commitment. The runner computes the transaction
+Merkle root and witness commitment, checks block limits, and validates the assembled
+transaction set through the node's proposal mode before grinding. While waiting,
+it refreshes the template every 60 seconds (`--refresh`), freezing the final
+candidate at least 45 seconds before relay.
+
+It mines minimum-difficulty blocks using the 20-minute exception. It waits when the required timestamp is too far in the future,
 refreshes stale work, and skips difficulty adjustment blocks. A preceding
 minimum-difficulty block does not by itself permit another one at minimum
 difficulty. Finding a difficulty-1 block takes about 4.3 billion hashes on
@@ -599,8 +608,116 @@ alongside the GPU miner (it currently uses this repository's `datadir/`):
 uv run python -u relay_testnet4.py
 ```
 
-It connects to the node's current testnet4 peers shortly before a prepared
-block's timestamp becomes valid, and relays the block using Bitcoin P2P framing.
+It maintains persistent connections to up to 64 testnet4 peers from the node's
+active connections and address book, prioritizing measured peers and using the
+discovered-peer catalog as a fallback. Each socket has one I/O owner, answers
+idle pings, measures latency with periodic keepalives, and reconnects with bounded
+backoff. The peer set refreshes every five minutes. At the prepared block's valid
+timestamp it relays using those existing connections and Bitcoin P2P framing.
+Observed block inventory/header announcements and the first local send's start
+and completion are recorded in `logs/relay-events.jsonl`, with wall and monotonic
+timestamps. A bounded background queue keeps disk writes off the sending threads.
+These observations are receipt times at this machine, not proof of remote arrival
+or acceptance; peer announcements are unvalidated until checked by the node.
+Use `relay_testnet4.py --peers 200` to increase the connection target; the allowed
+range is 1–256. Actual established connections depend on peer availability.
+Read-only NTP sampling corrects relay
+scheduling for the Mac's clock offset and measured peer latency; it does not
+change system time. Blocks larger than 1 KB use a sparse timing sweep with eight, four, or two
+copies per peer depending on their size, keeping retry traffic bounded.
 Local acceptance can still be an equal-work side branch: verify mined hashes
 against the public chain before counting them as wins. The records in
 `logs/mined-blocks.jsonl` capture local acceptance at submission time.
+
+On macOS, `caffeinate -is` keeps the machine awake while the miner runs;
+its system-sleep assertion applies while connected to AC power.
+
+Run these services alongside the miner and relay in separate terminals.
+
+```bash
+uv run python -u peer_fork_choice.py
+uv run python -u verify_node_wins.py YOUR_TESTNET4_ADDRESS --continuous
+uv run python -u refresh_relay_peers.py
+```
+
+For an equal-work fork up to 32 blocks deep, the tie-breaker checks up to
+16 IPv4 network groups. It requires at least eight attempts and 75% agreement
+on the same alternative in two rounds 90 seconds apart. Missing replies
+count against the threshold. It checks local block availability and rechecks
+the tip before requesting a preference through rbitcoin. Peer sampling is
+a heuristic and does not guarantee that the selected branch will survive.
+
+Refresh and measure a bounded, diverse set of public relay peers with:
+
+```bash
+uv run python discover_testnet4_peers.py
+uv run python probe_testnet4_peers.py
+```
+
+The relay prioritizes the fastest synced peers from `logs/relay-peer-quality.json`
+for up to 24 hours, alongside the node's active connections and address book.
+
+To pre-mine linked descendants during the timestamp wait, use
+`gpu_testnet4.py YOUR_TESTNET4_ADDRESS --stack-depth 6`. The stack includes up
+to six blocks, stops before retarget heights, and excludes transactions already
+included in earlier stack blocks. Its unpublished descendants and metadata are
+saved in `logs/stacks/`. A cached descendant is reused only if its parent,
+timestamp, and transaction list still match fresh node work; otherwise the miner
+rebuilds it to keep including mempool transactions. Each block still has to pass
+node validation and its own timestamp gate before submission. Valid parents are
+sent promptly; the miner does not withhold them waiting for future-dated children.
+Stack preparation stops before the relay window and when the chain tip changes.
+
+### Node-based mining operations
+
+`verify_node_wins.py ADDRESS --continuous` writes `logs/node-wins.json` from
+the fully validating testnet4 node. It verifies owned coinbase artifacts, checks
+each height against the active chain, and requires the tip to remain unchanged
+throughout the audit. Reports include tip hash, chainwork, and confirmations;
+they are snapshots and can change after a reorg. The older `public-wins.json`
+is historical explorer output and is no longer the live accounting source.
+
+The explorer-based `follow_testnet4.py` service is disabled. The node chooses
+its chain by consensus work; no external API calls `preciousblock` on its behalf.
+`refresh_relay_peers.py` renews P2P address discovery and quality probes every
+six hours. The relay retains working sockets across target-list refreshes.
+
+### Local mining dashboard
+
+Run the verifier above with the same payout address, then start the dashboard.
+
+```bash
+uv run python mining_dashboard.py YOUR_TESTNET4_ADDRESS
+```
+
+Open [Mining desk](http://127.0.0.1:8765/) on this Mac. Keep it on loopback.
+The page reads local RPC and logs every 30 seconds while open. Process checks
+use the miner and relay PIDs in `logs/gpu-miner.pid` and `logs/relay.pid`.
+Missing PID files mean unverified status. A running process can still be idle.
+Node peers exclude the separate relay connections. The fork indicator counts
+known valid forks and header branches at or above local height.
+
+Owned blocks disappear while syncing, after a tip change until the verifier
+catches up, or when the audit is over 150 seconds old. The table counts active
+local blocks, including provisional ones. Mature means at least 100 confirmations.
+It does not establish that the reward remains unspent.
+
+Select **Check peers now** or run the same one-shot check in a terminal.
+
+```bash
+uv run python check_testnet4.py YOUR_TESTNET4_ADDRESS
+```
+
+This audits local receipts again and requests headers for the local height and
+latest owned height from up to 16 distinct IPv4 /16 groups. It never changes
+chain selection. A corroborated height requires at least eight attempts,
+75% matching across all attempts and no conflicting children of the same
+parent. An earlier fork, timeout or missing header can all yield an unknown
+result. Any conflicting child is flagged. The CLI exits nonzero for conflict,
+insufficient evidence or a failed check. Retry if the local tip changed.
+The page expires the sample on refresh after 90 seconds or a tip change.
+
+Agreement only covers the sampled heights. Peers could be ahead, share an
+operator or later reorganize. If evidence conflicts, inspect the node's
+`getchaintips` and compare `getblockheader` chainwork for known branches.
+Recheck after the node syncs before treating a new reward as retained.

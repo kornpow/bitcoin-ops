@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Testnet4 · Mining desk</title>
+<style>
+*{box-sizing:border-box}body{background:#0c1217;color:#edf4f6;font:15px/1.55 system-ui;margin:0;font-variant-numeric:tabular-nums}
+main{max-width:1100px;margin:auto;padding:4vw 22px}header,.line{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{letter-spacing:-1.5px;font-size:34px;margin:3px 0 18px}h2{font-size:19px;margin:0}
+small,th{font:12px monospace;letter-spacing:1.4px;text-transform:uppercase;color:#9aafbd}
+em,.good{color:#67e6bd;font-style:normal}.warn{color:#ffbc72}
+section,article{background:#131e26;border:1px solid #263742;border-radius:14px;padding:20px;min-width:0}
+section{margin:15px 0;overflow:auto}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+strong{display:block;font-size:29px;letter-spacing:-1px}p,footer{color:#a5bac6;margin:8px 0}
+button{background:#74ebc6;color:#082b26;border:0;border-radius:8px;padding:11px 16px;font-weight:bold;cursor:pointer}button:disabled{opacity:.55}
+code{overflow-wrap:anywhere;color:#adc3d0}table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}
+td,th{padding:12px 7px;border-bottom:1px solid #263742}td:first-child,th:first-child{text-align:left}
+summary{cursor:pointer}details code{white-space:normal;display:block;width:210px}
+@media(max-width:740px){.grid{grid-template-columns:1fr 1fr}article{padding:13px}strong{font-size:23px}main{padding:22px 12px}}
+</style>
+<main><header><div><small><em>◆ &nbsp; rbitcoin</em> &nbsp; / &nbsp; Testnet4</small><h1>Mining desk</h1></div><p id="clock" role="status">Connecting…</p></header>
+<div id="data" hidden>
+<div class="grid" id="cards"></div>
+<section><div class="line"><h2>Chain agreement</h2><button id="check">Check peers now</button></div>
+<p id="health"></p><code id="hash"></code><p id="votes" aria-live="polite"></p>
+<footer>Peer headers show agreement at a height. Peers may be ahead or share an operator.</footer></section>
+<section><h2>Owned blocks</h2><p id="note"></p><table><thead><tr><th>Height</th><th>Block hash</th><th>Confirmations</th><th>Fees · sats</th><th>Maturity</th></tr></thead><tbody id="rows"></tbody></table></section>
+</div><footer>Local node · Refreshes every 30 seconds while open · Process status does not measure hash rate.</footer></main>
+<script>
+const el=id=>document.getElementById(id), fmt=n=>n.toLocaleString('en-US')
+let proof, busy=false, failed=false
+function showProof(d){
+ const out=el('votes');out.className='warn'
+ if(busy){out.textContent='Sampling peer headers…';return}
+ if(!proof){out.textContent=failed?'Check incomplete. Retry after the tip settles.':'No peer sample yet.';return}
+ const list=[proof.tip,proof.latest_owned].filter(Boolean)
+ if(!d.synced||proof.tip.hash!==d.tip||d.now-proof.checked_at>90||d.now<proof.checked_at){out.textContent='Sample expired or chain changed. Check again.';return}
+ if(list.every(v=>v.status==='corroborated'))out.className='good'
+ out.textContent=list.map((v,i)=>(i?'Latest owned':'Node')+' #'+v.height+' · '+v.matches+'/'+v.attempted+' match · '+v.status+' ('+v.inconclusive+' unknown)').join('   /   ')+' · '+new Date(proof.checked_at*1000).toLocaleTimeString()
+}
+async function refresh(){
+ try{
+ const r=await fetch('/status',{signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error()
+ const d=await r.json(),b=d.blocks
+ el('clock').textContent='Updated '+new Date(d.now*1000).toLocaleTimeString()
+ el('cards').replaceChildren(...[['Local height',fmt(d.height)],['Node peers',d.peers],['Local active',b?.length??'—'],['Mature',b?.filter(x=>x.confirmations>=100).length??'—']].map(([k,v])=>{
+ const a=document.createElement('article');for(const [tag,t] of [['small',k],['strong',v]]){const n=document.createElement(tag);n.textContent=t;a.append(n)}return a}))
+ el('health').className=d.synced&&!d.forks&&d.miner&&d.relay&&d.peers?'good':'warn'
+ el('health').textContent=[d.synced?'Synced':'Sync pending','Miner '+(d.miner?'running':'unverified'),'Relay '+(d.relay?'running':'unverified'),d.forks+' competing branches at or above local height'].join('  ·  ')
+ el('hash').textContent=d.tip;showProof(d)
+ el('note').textContent=b?'Local active chain only. Maturity starts at 100 confirmations. Expand a hash to copy it.':'Waiting for a fresh audit at this tip. Counts hidden.'
+ el('rows').replaceChildren(...(b||[]).slice().reverse().map(x=>{
+ const tr=document.createElement('tr');tr.insertCell().textContent=x.height
+ const det=document.createElement('details'),s=document.createElement('summary'),c=document.createElement('code')
+ s.textContent=x.hash.slice(8,18)+'…'+x.hash.slice(-6);c.textContent=x.hash;det.append(s,c);tr.insertCell().append(det)
+ tr.insertCell().textContent=fmt(x.confirmations);tr.insertCell().textContent=fmt(x.fees_sats)
+ const m=tr.insertCell();m.className=x.confirmations>=100?'good':'warn';m.textContent=x.confirmations>=100?'Mature':'Pending';return tr}))
+ el('data').hidden=false
+ }catch{el('data').hidden=true;el('clock').textContent='Node unavailable · Retrying'}
+}
+el('check').onclick=async()=>{
+ busy=true;proof=null;el('check').disabled=true;el('votes').textContent='Sampling peer headers…'
+ try{const r=await fetch('/check',{method:'POST'});if(!r.ok)throw Error();proof=await r.json()}catch{failed=true}
+ busy=false;el('check').disabled=false;await refresh()
+}
+refresh();setInterval(refresh,30000)
+</script></html>

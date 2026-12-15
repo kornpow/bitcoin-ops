@@ -12,7 +12,8 @@ import urllib.request
 from pathlib import Path
 
 from embit import script
-from embit.transaction import Transaction
+
+from mining_blocks import parse_block_transactions
 
 ROOT = Path(__file__).resolve().parent
 API = "https://blockstream.info/testnet4/api"
@@ -20,7 +21,7 @@ API = "https://blockstream.info/testnet4/api"
 
 def inspect_candidate(path, address):
     raw = bytes.fromhex(path.read_text())
-    if len(raw) < 82 or raw[80] != 1:
+    if len(raw) < 82:
         return None
     digest = hashlib.sha256(hashlib.sha256(raw[:80]).digest()).digest()
     if (
@@ -28,24 +29,28 @@ def inspect_candidate(path, address):
         or int.from_bytes(digest, "little") > 0xFFFF << 208
     ):
         return None
-    tx = Transaction.parse(raw[81:])
-    if tx.hash() != raw[36:68]:
+    try:
+        transactions = parse_block_transactions(raw)
+    except Exception:
         return None
+    tx = transactions[0]
     if len(tx.vin) != 1 or tx.vin[0].txid != bytes(32) or tx.vin[0].vout != 0xFFFFFFFF:
         return None
     height_script = tx.vin[0].script_sig.data
     height = int.from_bytes(height_script[1 : 1 + height_script[0]], "little")
     expected = script.address_to_scriptpubkey(address).data
     subsidy = 5_000_000_000 >> (height // 210000)
-    if not any(
-        out.script_pubkey.data == expected and out.value == subsidy for out in tx.vout
-    ):
+    payout = sum(out.value for out in tx.vout if out.script_pubkey.data == expected)
+    if payout < subsidy:
         return None
     return {
         "height": height,
         "hash": path.stem,
         "address": address,
         "subsidy_sats": subsidy,
+        "payout_sats": payout,
+        "fees_sats": payout - subsidy,
+        "transactions": len(transactions),
     }
 
 
@@ -66,11 +71,21 @@ def main():
     parser.add_argument("address")
     parser.add_argument("--count", type=int, default=3)
     parser.add_argument("--watch", action="store_true")
+    parser.add_argument(
+        "--continuous",
+        action="store_true",
+        help="verify indefinitely without a win limit",
+    )
+    parser.add_argument(
+        "--interval", type=int, default=60, help="verification interval in seconds"
+    )
     args = parser.parse_args()
     previous = None
+    retry_delay = 300
     while True:
         verified = []
         pending = []
+        incomplete = False
         published = set()
         records = ROOT / "logs/mined-blocks.jsonl"
         if records.exists():
@@ -102,25 +117,42 @@ def main():
                     pending.append(candidate["hash"])
             except Exception as exc:
                 print(f"Verification {path.stem}: {exc}", flush=True)
+                incomplete = True
+                if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                    break
+        if incomplete:
+            print(
+                f"Verification incomplete; preserving last report; retry in {retry_delay}s",
+                flush=True,
+            )
+            if not (args.watch or args.continuous):
+                raise SystemExit(1)
+            time.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 1800)
+            continue
+        retry_delay = 300
         verified.sort(key=lambda block: block["height"])
         proof = {
             "verified_public_wins": len(verified),
-            "target": args.count,
+            "target": None if args.continuous else args.count,
             "blocks": verified,
             "unconfirmed_candidates": pending,
             "checked_at": int(time.time()),
             "source": API,
         }
-        (ROOT / "logs/public-wins.json").write_text(json.dumps(proof, indent=2) + "\n")
+        proof_path = ROOT / "logs/public-wins.json"
+        temporary = proof_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(proof, indent=2) + "\n")
+        temporary.replace(proof_path)
         state = tuple(block["hash"] for block in verified)
         if state != previous:
             print(json.dumps(proof), flush=True)
             previous = state
-        if len(verified) >= args.count:
+        if not args.continuous and len(verified) >= args.count:
             return
-        if not args.watch:
+        if not (args.watch or args.continuous):
             raise SystemExit(1)
-        time.sleep(30)
+        time.sleep(args.interval)
 
 
 if __name__ == "__main__":
