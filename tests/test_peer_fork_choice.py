@@ -7,7 +7,9 @@ import peer_fork_choice as fork
     "support,work,changed,switch",
     [
         (12, "ff", False, True),
-        (11, "ff", False, False),
+        (11, "ff", False, True),
+        (9, "ff", False, True),
+        (8, "ff", False, False),
         (16, "fe", False, False),
         (16, "ff", True, False),
     ],

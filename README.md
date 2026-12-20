@@ -641,7 +641,7 @@ uv run python -u refresh_relay_peers.py
 ```
 
 For an equal-work fork up to 32 blocks deep, the tie-breaker checks up to
-16 IPv4 network groups. It requires at least eight attempts and 75% agreement
+16 IPv4 network groups. It requires at least eight attempts and 55% agreement (9 of 16)
 on the same alternative in two rounds 90 seconds apart. Missing replies
 count against the threshold. It checks local block availability and rechecks
 the tip before requesting a preference through rbitcoin. Peer sampling is

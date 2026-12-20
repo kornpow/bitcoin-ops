@@ -51,7 +51,7 @@ def poll(previous=None):
             len(peers),
             flush=True,
         )
-        if support * 4 < 3 * len(peers):
+        if support * 100 < 55 * len(peers):
             continue
         pair = (info["bestblockhash"], header["hash"])
         if previous != pair:
